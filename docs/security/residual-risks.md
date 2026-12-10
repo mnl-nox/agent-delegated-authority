@@ -16,7 +16,6 @@ These are limits of the reference implementation and of a deployment. They are n
 | External retest | Not done. |
 | Cumulative spend | Enforced only when a grant sets `cumulative_max_amount` or `cumulative_<field>`. `max_amount` stays per intent. The reference ledger is one process. Workers that do not share a store do not share a pool. |
 | Explicit `defaultAction: ALLOW` | Unmatched calls follow that configured action. v0.1 does not rewrite it to `BLOCK`. Consequential policies should set `BLOCK`. |
-| Freeform argument names | The evaluator does not run prompt text. A policy can still name a field the caller controls. There is no universal argument whitelist. |
 | Receipt chain | `verifyReceiptChain` does not detect a dropped tail. |
 | Injection inside the grant | An injected instruction that keeps the call inside the grant is `ALLOW`. The receipt does not record which input caused the intent. See [attack 07](../../examples/attacks/07-in-grant-injection.txt) and #48. |
 

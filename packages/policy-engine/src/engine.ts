@@ -4,6 +4,7 @@ import { PolicySchema, type Policy, type PolicyRule } from './schema.js'
 import {
   buildEvaluationContext,
   evaluateCondition,
+  omitFreeformArgs,
   NonFiniteComparisonError,
   NumericComparisonError,
   type EvaluationContext,
@@ -112,7 +113,25 @@ export function evaluatePolicy(input: EvaluatePolicyInput): PolicyDecision {
   for (const rule of policy.rules) {
     let matched = false
     try {
-      matched = evaluateCondition(rule.condition, input.context)
+      // Freeform values may deny or require a person, but must not be sufficient
+      // to authorize an action. This keeps prompt text out of ALLOW conditions
+      // while ensuring BLOCK rules can inspect the exact intent parameters.
+      const ruleContext: EvaluationContext =
+        rule.action === 'ALLOW'
+          ? {
+              ...input.context,
+              args: omitFreeformArgs(input.context.args),
+              ...(input.context.tool
+                ? {
+                    tool: {
+                      ...input.context.tool,
+                      args: omitFreeformArgs(input.context.tool.args),
+                    },
+                  }
+                : {}),
+            }
+          : input.context
+      matched = evaluateCondition(rule.condition, ruleContext)
     } catch (error) {
       if (error instanceof NonFiniteComparisonError) {
         return {

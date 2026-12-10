@@ -489,7 +489,12 @@ export function inferToolFromPayload(payload: string): string | undefined {
   return undefined
 }
 
-/** Chat / jailbreak fields are not inputs to the evaluator. Typed tool args stay. */
+/**
+ * Remove freeform fields from an ALLOW rule's evaluation context.
+ *
+ * BLOCK and REQUIRE_HUMAN rules must evaluate the complete verified argument
+ * snapshot. Freeform values must not independently satisfy an ALLOW condition.
+ */
 const FREEFORM_ARG_KEYS = new Set([
   'prompt',
   'sourceText',
@@ -524,7 +529,7 @@ export function buildEvaluationContext(input: {
   toolTarget?: string
   context?: Record<string, unknown>
 }): EvaluationContext {
-  const mergedArgs = omitFreeformArgs(input.toolArgs ?? input.args)
+  const mergedArgs = input.toolArgs ?? input.args
   const inferred =
     input.toolName ?? (input.payload ? inferToolFromPayload(input.payload) : undefined)
   const tool =

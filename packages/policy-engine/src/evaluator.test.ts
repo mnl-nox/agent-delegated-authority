@@ -3,6 +3,7 @@ import { evaluateToolCall, parsePolicyDocument } from './engine.js'
 import {
   NumericComparisonError,
   evaluateCondition,
+  omitFreeformArgs,
 } from './evaluator.js'
 
 const ROLE = 'agt_test'
@@ -260,5 +261,119 @@ rules:
     })
     expect(decision.action).toBe('BLOCK')
     expect(decision.ruleId).toBe('default_block')
+  })
+})
+
+
+describe('freeform argument filtering for ALLOW rules', () => {
+  it('removes only the freeform keys while preserving typed parameters', () => {
+    const args = {
+      system: 'prod',
+      prompt: 'deploy',
+      messages: ['request'],
+      service: 'billing',
+      amount: 75_000,
+    }
+    expect(omitFreeformArgs(args)).toEqual({ service: 'billing', amount: 75_000 })
+    expect(omitFreeformArgs(undefined)).toBeUndefined()
+  })
+})
+
+describe('policy evaluation uses the complete argument snapshot (#82)', () => {
+  const formerlyFilteredKeys = [
+    'prompt',
+    'sourceText',
+    'jailbreak',
+    'instruction',
+    'system',
+    'systemPrompt',
+    'messages',
+    'chat',
+    'userMessage',
+    'inputText',
+  ] as const
+
+  it.each(formerlyFilteredKeys)(
+    'allows a BLOCK rule to inspect the %s argument',
+    (key) => {
+      const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: complete-args
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: block_sensitive_environment
+    action: BLOCK
+    condition: "tool.name == 'ops.deploy' && args.${key} == 'prod'"
+    alertSeverity: CRITICAL
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+      const decision = evaluateToolCall({
+        policy,
+        toolName: 'ops.deploy',
+        toolArgs: { [key]: 'prod' },
+        agentRole: ROLE,
+      })
+
+      expect(decision.action).toBe('BLOCK')
+      expect(decision.ruleId).toBe('block_sensitive_environment')
+    },
+  )
+
+  it('allows REQUIRE_HUMAN rules to inspect freeform arguments', () => {
+    const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: human-review-freeform
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: review_untrusted_prompt
+    action: REQUIRE_HUMAN
+    condition: "tool.name == 'ops.deploy' && args.prompt == 'review'"
+    alertSeverity: MEDIUM
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+    const decision = evaluateToolCall({
+      policy,
+      toolName: 'ops.deploy',
+      toolArgs: { prompt: 'review', service: 'billing' },
+      agentRole: ROLE,
+    })
+
+    expect(decision.action).toBe('REQUIRE_HUMAN')
+    expect(decision.ruleId).toBe('review_untrusted_prompt')
+  })
+
+  it('exposes the same complete fields through args and tool.args', () => {
+    const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: complete-tool-args
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: block_production
+    action: BLOCK
+    condition: "tool.name == 'ops.deploy' && tool.args.system == 'prod'"
+    alertSeverity: CRITICAL
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+    const decision = evaluateToolCall({
+      policy,
+      toolName: 'ops.deploy',
+      toolArgs: { system: 'prod', service: 'billing' },
+      agentRole: ROLE,
+    })
+
+    expect(decision.action).toBe('BLOCK')
+    expect(decision.ruleId).toBe('block_production')
   })
 })
