@@ -5,6 +5,7 @@
 export interface EvaluationContext {
   readonly tool?: {
     readonly name?: string
+    readonly target?: string
     readonly args?: Record<string, unknown>
   }
   readonly args?: Record<string, unknown>
@@ -18,6 +19,8 @@ type Token =
   | { type: 'ident'; value: string }
   | { type: 'string'; value: string }
   | { type: 'number'; value: number }
+  | { type: 'boolean'; value: boolean }
+  | { type: 'null' }
   | { type: 'op'; value: string }
   | { type: 'lparen' }
   | { type: 'rparen' }
@@ -26,6 +29,24 @@ type Token =
   | { type: 'comma' }
   | { type: 'dot' }
   | { type: 'eof' }
+
+function scanNumber(input: string, start: number): { readonly value: number; readonly next: number } {
+  let i = start
+  let num = ''
+  let dots = 0
+  while (i < input.length && /[0-9.]/.test(input[i]!)) {
+    if (input[i] === '.') {
+      dots += 1
+      if (dots > 1) throw new Error(`Invalid numeric literal at position ${start}`)
+    }
+    num += input[i]
+    i += 1
+  }
+  if (num === '' || num === '.') throw new Error(`Invalid numeric literal at position ${start}`)
+  const value = Number(num)
+  if (!Number.isFinite(value)) throw new Error(`Invalid numeric literal at position ${start}`)
+  return { value, next: i }
+}
 
 function tokenize(input: string): Token[] {
   const tokens: Token[] = []
@@ -71,24 +92,48 @@ function tokenize(input: string): Token[] {
 
     if (ch === "'" || ch === '"') {
       const quote = ch
+      const start = i
       i += 1
       let value = ''
       while (i < input.length && input[i] !== quote) {
-        value += input[i]
+        const current = input[i]!
+        if (current === '\n' || current === '\r') {
+          throw new Error(`Unterminated string literal at position ${start}`)
+        }
+        if (current === '\\') {
+          const escaped = input[i + 1]
+          if (escaped == null) throw new Error(`Unterminated string literal at position ${start}`)
+          if (escaped === 'n') value += '\n'
+          else if (escaped === 't') value += '\t'
+          else if (escaped === '\\' || escaped === "'" || escaped === '"') value += escaped
+          else throw new Error(`Invalid string escape at position ${i}`)
+          i += 2
+          continue
+        }
+        value += current
         i += 1
+      }
+      if (i >= input.length) {
+        throw new Error(`Unterminated string literal at position ${start}`)
       }
       i += 1
       tokens.push({ type: 'string', value })
       continue
     }
 
+    if (ch === '-' && i + 1 < input.length && /[0-9]/.test(input[i + 1]!)) {
+      const start = i
+      i += 1
+      const parsed = scanNumber(input, i)
+      i = parsed.next
+      tokens.push({ type: 'number', value: -parsed.value })
+      continue
+    }
+
     if (/[0-9]/.test(ch)) {
-      let num = ''
-      while (i < input.length && /[0-9.]/.test(input[i])) {
-        num += input[i]
-        i += 1
-      }
-      tokens.push({ type: 'number', value: Number(num) })
+      const parsed = scanNumber(input, i)
+      i = parsed.next
+      tokens.push({ type: 'number', value: parsed.value })
       continue
     }
 
@@ -100,6 +145,12 @@ function tokenize(input: string): Token[] {
       }
       if (ident === 'in') {
         tokens.push({ type: 'op', value: ident })
+      } else if (ident === 'true') {
+        tokens.push({ type: 'boolean', value: true })
+      } else if (ident === 'false') {
+        tokens.push({ type: 'boolean', value: false })
+      } else if (ident === 'null') {
+        tokens.push({ type: 'null' })
       } else {
         tokens.push({ type: 'ident', value: ident })
       }
@@ -107,7 +158,7 @@ function tokenize(input: string): Token[] {
     }
 
     const two = input.slice(i, i + 2)
-    if (['==', '!=', '>=', '<=', '&&'].includes(two)) {
+    if (['==', '!=', '>=', '<=', '&&', '||'].includes(two)) {
       tokens.push({ type: 'op', value: two })
       i += 2
       continue
@@ -125,28 +176,64 @@ function tokenize(input: string): Token[] {
   return tokens
 }
 
+const DANGEROUS_PROPERTY = new Set(['__proto__', 'constructor', 'prototype'])
+
 function hasOwn(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key)
 }
 
+function isDangerousPath(path: string): boolean {
+  return path.split('.').some((part) => DANGEROUS_PROPERTY.has(part))
+}
+
 function resolvePath(ctx: EvaluationContext, path: string): unknown {
+  if (isDangerousPath(path)) return undefined
   const parts = path.split('.')
   let current: unknown = ctx
   for (const part of parts) {
+    if (DANGEROUS_PROPERTY.has(part)) return undefined
     if (current == null || typeof current !== 'object') return undefined
     if (!hasOwn(current, part)) return undefined
     current = (current as Record<string, unknown>)[part]
   }
-  if (path.startsWith('args.') && current === undefined && ctx.args) {
+  if (current !== undefined) return current
+  // A single argument key that itself contains dots, only when the walk did not resolve.
+  if (path.startsWith('args.') && ctx.args && !isDangerousPath(path)) {
     const key = path.slice('args.'.length)
-    return hasOwn(ctx.args, key) ? ctx.args[key] : undefined
+    if (!isDangerousPath(key) && hasOwn(ctx.args, key)) return ctx.args[key]
   }
   if (path === 'tool.name' && ctx.tool?.name) return ctx.tool.name
-  if (path.startsWith('tool.args.') && ctx.tool?.args) {
+  if (path.startsWith('tool.args.') && ctx.tool?.args && !isDangerousPath(path)) {
     const key = path.slice('tool.args.'.length)
-    return hasOwn(ctx.tool.args, key) ? ctx.tool.args[key] : undefined
+    if (!isDangerousPath(key) && hasOwn(ctx.tool.args, key)) return ctx.tool.args[key]
   }
   return current
+}
+
+function containsValue(current: unknown, arg: unknown, ignoreCase: boolean): boolean {
+  if (typeof current === 'string') {
+    // A substring test needs a resolved, non-empty string needle. A missing path
+    // (undefined), null, an object, or '' never matches — otherwise `String(arg)`
+    // would turn them into "undefined"/"null"/"[object Object]"/"" and match (#63).
+    if (typeof arg !== 'string' || arg.length === 0) return false
+    const haystack = ignoreCase ? current.toLowerCase() : current
+    const needle = ignoreCase ? arg.toLowerCase() : arg
+    return haystack.includes(needle)
+  }
+  if (Array.isArray(current)) {
+    // Array membership needs a resolved scalar. A missing path, null, or object
+    // argument is not a member of anything (#63).
+    if (typeof arg !== 'string' && typeof arg !== 'number' && typeof arg !== 'boolean') {
+      return false
+    }
+    return current.some((item) => {
+      if (ignoreCase && typeof item === 'string' && typeof arg === 'string') {
+        return item.toLowerCase() === arg.toLowerCase()
+      }
+      return item === arg
+    })
+  }
+  return false
 }
 
 class Parser {
@@ -176,7 +263,24 @@ class Parser {
   }
 
   private parseOr(): boolean {
-    return this.parseAnd()
+    let left = this.parseAnd()
+    let next = this.peek()
+    while (next.type === 'op' && next.value === '||') {
+      this.consume()
+      if (left) {
+        try {
+          this.parseAnd()
+        } catch (error) {
+          if (!(error instanceof NumericComparisonError) && !(error instanceof NonFiniteComparisonError)) {
+            throw error
+          }
+        }
+      } else {
+        left = this.parseAnd()
+      }
+      next = this.peek()
+    }
+    return left
   }
 
   private parseAnd(): boolean {
@@ -184,8 +288,20 @@ class Parser {
     let next = this.peek()
     while (next.type === 'op' && next.value === '&&') {
       this.consume()
-      const right = this.parseComparison()
-      left = left && right
+      if (!left) {
+        // The conjunction is already false. Still parse the right side so the
+        // token stream stays aligned, but a numeric failure there cannot make
+        // this clause true and must not block an unrelated tool.
+        try {
+          this.parseComparison()
+        } catch (error) {
+          if (!(error instanceof NumericComparisonError) && !(error instanceof NonFiniteComparisonError)) {
+            throw error
+          }
+        }
+      } else {
+        left = this.parseComparison()
+      }
       next = this.peek()
     }
     return left
@@ -198,10 +314,14 @@ class Parser {
     if (op.type === 'op' && op.value === 'in') {
       this.consume()
       const values = this.parseArray()
+      // An unresolved path (undefined) is not a member of any list, and an
+      // unresolved list element (undefined) is not a member to test against (#63).
+      if (left === undefined) return false
+      const present = values.filter((v) => v !== undefined)
       if (Array.isArray(left)) {
-        return values.some((v) => left.includes(v))
+        return present.some((v) => left.includes(v))
       }
-      return values.includes(left)
+      return present.includes(left)
     }
 
     if (op.type === 'op' && ['==', '!=', '>', '<', '>=', '<='].includes(op.value)) {
@@ -211,18 +331,33 @@ class Parser {
       return compare(operator, left, right)
     }
 
-    return Boolean(left)
+    if (typeof left !== 'boolean') {
+      throw new Error('condition must be boolean')
+    }
+    return left
   }
 
   private parseArray(): unknown[] {
-    this.consume() // [
+    if (this.peek().type !== 'lbracket') throw new Error('Expected array literal')
+    this.consume()
     const values: unknown[] = []
-    while (this.peek().type !== 'rbracket') {
-      values.push(this.parsePrimary())
-      if (this.peek().type === 'comma') this.consume()
+    if (this.peek().type === 'rbracket') {
+      this.consume()
+      return values
     }
-    this.consume() // ]
-    return values
+    while (true) {
+      values.push(this.parsePrimary())
+      if (this.peek().type === 'comma') {
+        this.consume()
+        if (this.peek().type === 'rbracket') throw new Error('Trailing comma in array literal')
+        continue
+      }
+      if (this.peek().type === 'rbracket') {
+        this.consume()
+        return values
+      }
+      throw new Error('Expected comma between array elements')
+    }
   }
 
   private parsePrimary(): unknown {
@@ -233,36 +368,42 @@ class Parser {
       return token.value
     }
 
+    if (token.type === 'boolean' || token.type === 'null') {
+      this.consume()
+      return token.type === 'boolean' ? token.value : null
+    }
+
     if (token.type === 'ident') {
       this.consume()
-      const base = token.value
+      let path = token.value
+      let current: unknown = resolvePath(this.ctx, path)
 
-      if (this.peek().type === 'dot') {
+      while (this.peek().type === 'dot') {
         this.consume()
-        const method = this.consume()
-        const methodName =
-          method.type === 'ident' || method.type === 'op' ? method.value : undefined
-        if (!methodName) throw new Error('Expected method name after dot')
+        const member = this.consume()
+        const memberName =
+          member.type === 'ident' || member.type === 'op' ? member.value : undefined
+        if (!memberName) throw new Error('Expected member name after dot')
 
-        if (methodName === 'contains' && this.peek().type === 'lparen') {
+        if ((memberName === 'contains' || memberName === 'icontains') && this.peek().type === 'lparen') {
           this.consume()
           const arg = this.parsePrimary()
-          if (this.peek().type === 'rparen') this.consume()
-          const haystack = String(resolvePath(this.ctx, base) ?? '')
-          return haystack.toLowerCase().includes(String(arg).toLowerCase())
+          if (this.peek().type !== 'rparen') throw new Error('Expected closing parenthesis')
+          this.consume()
+          return containsValue(current, arg, memberName === 'icontains')
         }
 
-        const path = `${base}.${methodName}`
-        if (this.peek().type === 'dot') {
-          this.consume()
-          const tail = this.consume()
-          if (tail.type !== 'ident') throw new Error('Expected identifier')
-          return resolvePath(this.ctx, `${path}.${tail.value}`)
+        if (DANGEROUS_PROPERTY.has(memberName)) {
+          current = undefined
+          path = `${path}.${memberName}`
+          continue
         }
-        return resolvePath(this.ctx, path)
+
+        path = `${path}.${memberName}`
+        current = resolvePath(this.ctx, path)
       }
 
-      return resolvePath(this.ctx, base)
+      return current
     }
 
     if (token.type === 'lbracket') {
@@ -271,16 +412,33 @@ class Parser {
 
     if (token.type === 'lparen') {
       this.consume()
-      const inner = this.parseOr()
-      if (this.peek().type === 'rparen') this.consume()
-      return inner
+      try {
+        const inner = this.parseOr()
+        if (this.peek().type !== 'rparen') {
+          throw new Error('Expected closing parenthesis')
+        }
+        this.consume()
+        return inner
+      } catch (error) {
+        // Short-circuit `&&` ignores NumericComparisonError on the RHS. When the
+        // RHS is parenthesized, consume the closing `)` before rethrowing so the
+        // token stream stays aligned (#25).
+        if (
+          error instanceof NumericComparisonError ||
+          error instanceof NonFiniteComparisonError
+        ) {
+          if (this.peek().type === 'rparen') this.consume()
+          throw error
+        }
+        throw error
+      }
     }
 
     throw new Error(`Unexpected token: ${token.type}`)
   }
 }
 
-/** Ordered or equality comparison saw NaN or an infinity. Callers must fail closed. */
+/** Ordered comparison saw NaN or an infinity. Callers must fail closed. */
 export class NonFiniteComparisonError extends Error {
   constructor() {
     super('non-finite values cannot satisfy a numeric comparison')
@@ -288,23 +446,31 @@ export class NonFiniteComparisonError extends Error {
   }
 }
 
+/** Ordered comparison saw a value that is not a finite number. Callers must fail closed. */
+export class NumericComparisonError extends Error {
+  constructor() {
+    super('ordered comparison requires finite numbers')
+    this.name = 'NumericComparisonError'
+  }
+}
+
 function compare(operator: string, left: unknown, right: unknown): boolean {
-  const nonFiniteNumber =
-    (typeof left === 'number' && !Number.isFinite(left)) ||
-    (typeof right === 'number' && !Number.isFinite(right))
-  if (nonFiniteNumber) throw new NonFiniteComparisonError()
+  if (operator === '==' || operator === '!=') {
+    if (left === undefined || right === undefined) return false
+    return operator === '==' ? left === right : left !== right
+  }
 
-  if (operator === '==') return left === right
-  if (operator === '!=') return left !== right
+  if (typeof left !== 'number' || typeof right !== 'number') {
+    throw new NumericComparisonError()
+  }
+  if (!Number.isFinite(left) || !Number.isFinite(right)) {
+    throw new NonFiniteComparisonError()
+  }
 
-  const ln = typeof left === 'number' ? left : Number(left)
-  const rn = typeof right === 'number' ? right : Number(right)
-  if (!Number.isFinite(ln) || !Number.isFinite(rn)) return false
-
-  if (operator === '>') return ln > rn
-  if (operator === '<') return ln < rn
-  if (operator === '>=') return ln >= rn
-  if (operator === '<=') return ln <= rn
+  if (operator === '>') return left > right
+  if (operator === '<') return left < right
+  if (operator === '>=') return left >= right
+  if (operator === '<=') return left <= right
   return false
 }
 
@@ -355,18 +521,23 @@ export function buildEvaluationContext(input: {
   args?: Record<string, unknown>
   payload?: string
   agentRole?: string
+  toolTarget?: string
   context?: Record<string, unknown>
 }): EvaluationContext {
   const mergedArgs = omitFreeformArgs(input.toolArgs ?? input.args)
   const inferred =
     input.toolName ?? (input.payload ? inferToolFromPayload(input.payload) : undefined)
+  const tool =
+    inferred != null
+      ? {
+          name: inferred,
+          args: mergedArgs,
+          ...(input.toolTarget != null ? { target: input.toolTarget } : {}),
+        }
+      : undefined
 
   return {
-    tool: inferred
-      ? { name: inferred, args: mergedArgs }
-      : input.toolName
-        ? { name: input.toolName, args: mergedArgs }
-        : undefined,
+    tool,
     args: mergedArgs,
     payload: input.payload,
     agentRole: input.agentRole,

@@ -184,6 +184,7 @@ export async function runLaunchProof(input?: { readonly now?: Date }): Promise<L
   const legitBody = intent(agentA, [root.delegation_id], 'nonce_legit', 'purchase', 'airline/example', spend(legitAmount), parentExpiry)
   const legitLedger = new NonceLedger()
   const legitPending = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
     chain: [root],
     intent: legitBody,
     directory,
@@ -194,12 +195,14 @@ export async function runLaunchProof(input?: { readonly now?: Date }): Promise<L
     pendingStore,
     policyResolver,
     signer,
+    includeArgsUnredacted: true,
     execute: () => {
       executorCalls += 1
       return { unexpected: true }
     },
   })
   const legit = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
     chain: [root],
     intent: legitBody,
     directory,
@@ -210,6 +213,7 @@ export async function runLaunchProof(input?: { readonly now?: Date }): Promise<L
     pendingStore,
     policyResolver,
     signer,
+    includeArgsUnredacted: true,
     approval: signApproval(
       {
         intent_hash: legitPending.intentHash,
@@ -301,6 +305,7 @@ export async function runLaunchProof(input?: { readonly now?: Date }): Promise<L
 
   function run(signed: ReturnType<typeof signIntent>, chain: SignedDelegation[], actor: Identity = agentA) {
     return runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain,
       intent: signed,
       directory,
@@ -311,6 +316,7 @@ export async function runLaunchProof(input?: { readonly now?: Date }): Promise<L
       pendingStore,
       policyResolver,
       signer,
+      includeArgsUnredacted: true,
       execute: () => {
         executorCalls += 1
         return { actor: actor.id }

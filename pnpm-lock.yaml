@@ -39,12 +39,15 @@ importers:
 
   packages/adap-gateway:
     dependencies:
-      adap:
+      adap-core:
         specifier: workspace:*
         version: link:../aap
       adap-policy:
         specifier: workspace:*
         version: link:../policy-engine
+      adap-receipt:
+        specifier: workspace:*
+        version: link:../audit-verify
       adap-store-postgres:
         specifier: workspace:*
         version: link:../adap-store-postgres
@@ -64,7 +67,7 @@ importers:
 
   packages/adap-store-postgres:
     dependencies:
-      adap:
+      adap-core:
         specifier: workspace:*
         version: link:../aap
       adap-policy:
@@ -105,6 +108,9 @@ importers:
 
   packages/policy-engine:
     dependencies:
+      adap-receipt:
+        specifier: workspace:*
+        version: link:../audit-verify
       yaml:
         specifier: ^2.8.3
         version: 2.9.0

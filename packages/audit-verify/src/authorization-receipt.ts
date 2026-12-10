@@ -3,12 +3,14 @@
  * Normative: ../../spec/authorization-receipt.md
  */
 
-import { createPublicKey, verify as verifyEd25519 } from 'node:crypto'
+import { createPublicKey, sign as signEd25519, verify as verifyEd25519, type KeyObject } from 'node:crypto'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
+import { canonicalJson } from './canonical-json.js'
 
 export const AUTHORIZATION_RECEIPT_FORMAT_VERSION = 1 as const
 export const AUTHORIZATION_RECEIPT_KIND = 'adap.receipt' as const
+export const RECEIPT_CHECKPOINT_KIND = 'adap.receipt.checkpoint' as const
 
 export type AuthorizationReceiptAction =
   | 'ALLOW'
@@ -90,8 +92,15 @@ export interface ExecutionBinding {
   readonly targetSystem?: string
   readonly executed?: boolean
   readonly executedAt?: string
+  readonly outcome?: 'not_dispatched' | 'returned' | 'unknown' | 'failed_after_dispatch'
   /** Hash of the unsigned intent presented at the execution boundary. */
   readonly intentHash: string
+  /**
+   * The runtime's tool-definition hash for this call (`sha256:` + 64 lowercase hex),
+   * in the same form as a grant's `tool_definition_hash`. On `ALLOW` and
+   * `REQUIRE_HUMAN` it equals the pin. See spec/mcp-binding.md.
+   */
+  readonly toolDefinitionHash?: string
 }
 
 export interface HumanAttestation {
@@ -137,14 +146,40 @@ export interface AuthorizationReceiptV1 {
 export type UnsignedAuthorizationReceipt = Omit<AuthorizationReceiptV1, 'signature'>
 
 export interface VerifyAuthorizationReceiptResult {
+  /**
+   * True only when structure and content hash match, the signature is not the
+   * known demo placeholder, and — when `publicKeySpki` is supplied — Ed25519 verifies.
+   */
   readonly valid: boolean
   readonly contentHashOk: boolean
   readonly structureOk: boolean
+  /** True when a public key was supplied and Ed25519 was evaluated. */
+  readonly signatureChecked: boolean
+  /** Present when `signatureChecked` is true. */
+  readonly signatureOk?: boolean
+  /** True when the signature equals the known demo placeholder. */
+  readonly demoSignature: boolean
+  /**
+   * `verified` only when Ed25519 was checked and matched.
+   * `integrity_only` means structure and content hash matched and no key was supplied.
+   * That state is never `valid`.
+   */
+  readonly status: 'verified' | 'verified_nonconforming' | 'integrity_only' | 'invalid'
+  readonly failureReason?:
+    | 'MISSING_PUBLIC_KEY'
+    | 'SIGNATURE_NOT_VERIFIED'
+    | 'STRUCTURE_INVALID'
+    | 'DEV_UNCONFIGURED_CHECKS'
   readonly errors: readonly string[]
   readonly contentHash?: string
 }
 
+/** Known demo placeholder from emitAuthorizationReceipt({ demo: true }). */
+const DEMO_SIGNATURE_HEX = 'ab'.repeat(64)
+
 const HEX64 = /^[0-9a-f]{64}$/
+/** Same form as a grant's `tool_definition_hash` and `hashMcpToolDefinition`. */
+const TOOL_DEFINITION_HASH = /^sha256:[0-9a-f]{64}$/
 const HEX_SIG = /^[0-9a-f]{128}$/i
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
 
@@ -170,34 +205,12 @@ const HUMAN_STATUS = new Set<HumanAttestationStatus>([
   'escalated',
 ])
 
-/** Stable canonical JSON (sorted object keys, recursively). */
+/**
+ * Canonical JSON for receipt content hashes and signatures.
+ * Delegates to the single reference-profile serializer.
+ */
 export function canonicalReceiptJson(value: unknown): string {
-  return JSON.stringify(sortKeys(value))
-}
-
-const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys)
-  if (value != null && typeof value === 'object') {
-    const proto = Object.getPrototypeOf(value)
-    if (proto !== Object.prototype && proto !== null) {
-      throw new Error('canonicalReceiptJson rejects objects with a non-plain prototype')
-    }
-    const record = value as Record<string, unknown>
-    const sorted: Record<string, unknown> = Object.create(null)
-    for (const key of Object.keys(record).sort()) {
-      if (DANGEROUS_KEYS.has(key)) {
-        throw new Error(`canonicalReceiptJson rejects dangerous key: ${key}`)
-      }
-      sorted[key] = sortKeys(record[key])
-    }
-    return { ...sorted }
-  }
-  if (typeof value === 'number' && !Number.isFinite(value)) {
-    throw new Error('canonicalReceiptJson rejects non-finite numbers')
-  }
-  return value
+  return canonicalJson(value)
 }
 
 function sha256Hex(utf8: string): string {
@@ -400,6 +413,14 @@ function validateStructure(receipt: unknown): string[] {
         errors.push('execution.intentHash must be 64 hex chars')
       }
     }
+    // Absent means no tool definition was presented. Present (including null) must be well formed.
+    if (
+      execution.toolDefinitionHash !== undefined &&
+      (typeof execution.toolDefinitionHash !== 'string' ||
+        !TOOL_DEFINITION_HASH.test(execution.toolDefinitionHash))
+    ) {
+      errors.push('execution.toolDefinitionHash must be sha256: followed by 64 lowercase hex chars')
+    }
   }
 
   if (r.human != null) {
@@ -472,8 +493,13 @@ function validateSemanticInvariants(r: Record<string, unknown>): string[] {
       errors.push('REQUIRE_HUMAN receipts must include human attestation')
     }
   }
-  if (action === 'ALLOW' && human?.status === 'pending') {
-    errors.push('ALLOW receipts must not claim human.status=pending')
+  if (
+    action === 'ALLOW' &&
+    (human?.status === 'pending' ||
+      human?.status === 'declined' ||
+      human?.status === 'escalated')
+  ) {
+    errors.push(`ALLOW receipts must not claim human.status=${String(human.status)}`)
   }
   if (action === 'DEFER' && executed) {
     errors.push('DEFER receipts must not claim execution')
@@ -520,17 +546,30 @@ export function verifyReceiptSignature(receipt: AuthorizationReceiptV1, publicKe
   return verifyEd25519(null, Buffer.from(canonicalReceiptJson(unsigned)), key, Buffer.from(signature, 'hex'))
 }
 
+export type VerifyAuthorizationReceiptOptions = {
+  /** When set, Ed25519 is checked and `valid` requires a matching signature. */
+  readonly publicKeySpki?: string
+}
+
 /**
- * Offline structural + content-hash verification (no network).
- * Ed25519 verification is `verifyReceiptSignature`, and it requires the issuer public key.
+ * Offline verification (no network).
+ * Separates structure, content-hash, and optional Ed25519 signature checks.
+ * Demo placeholder signatures never count as valid evidence.
  */
-export function verifyAuthorizationReceipt(receipt: unknown): VerifyAuthorizationReceiptResult {
+export function verifyAuthorizationReceipt(
+  receipt: unknown,
+  options?: VerifyAuthorizationReceiptOptions
+): VerifyAuthorizationReceiptResult {
   const structureErrors = validateStructure(receipt)
   if (structureErrors.length > 0) {
     return {
       valid: false,
       contentHashOk: false,
       structureOk: false,
+      signatureChecked: false,
+      demoSignature: false,
+      status: 'invalid',
+      failureReason: 'STRUCTURE_INVALID',
       errors: structureErrors,
     }
   }
@@ -539,18 +578,68 @@ export function verifyAuthorizationReceipt(receipt: unknown): VerifyAuthorizatio
   const { signature: _sig, ...unsigned } = r
   const expected = contentHashOfUnsignedReceipt(unsigned)
   const contentHashOk = expected === r.integrity.contentHash
+  const demoSignature = r.signature.toLowerCase() === DEMO_SIGNATURE_HEX
   const errors: string[] = []
   if (!contentHashOk) {
     errors.push('integrity.contentHash mismatch')
   }
+  if (demoSignature) {
+    errors.push('signature is a demo placeholder; cryptographic verification was not performed')
+  }
+
+  let signatureChecked = false
+  let signatureOk: boolean | undefined
+  if (options?.publicKeySpki) {
+    signatureChecked = true
+    signatureOk = !demoSignature && verifyReceiptSignature(r, options.publicKeySpki)
+    if (!signatureOk) {
+      errors.push('ed25519 signature invalid')
+    }
+  }
+
+  if (!signatureChecked && contentHashOk && !demoSignature) {
+    errors.push('MISSING_PUBLIC_KEY')
+  }
+  const signatureVerified = signatureChecked && signatureOk === true && contentHashOk && !demoSignature
+  if (signatureChecked && signatureOk !== true && !errors.some((item) => item.includes('signature'))) {
+    errors.push('SIGNATURE_NOT_VERIFIED')
+  }
+  const devOptOut = unsafeDevUnconfigured(r)
+  if (devOptOut) errors.push('unsafe_dev_unconfigured_checks')
+  const conforming = signatureVerified && !devOptOut
+  const status = conforming
+    ? 'verified'
+    : signatureVerified && devOptOut
+      ? 'verified_nonconforming'
+      : contentHashOk && !demoSignature
+        ? 'integrity_only'
+        : 'invalid'
 
   return {
-    valid: contentHashOk,
+    valid: conforming,
     contentHashOk,
     structureOk: true,
+    signatureChecked,
+    signatureOk,
+    demoSignature,
+    status,
+    failureReason: conforming
+      ? undefined
+      : signatureVerified && devOptOut
+        ? 'DEV_UNCONFIGURED_CHECKS'
+        : !signatureChecked
+          ? 'MISSING_PUBLIC_KEY'
+          : 'SIGNATURE_NOT_VERIFIED',
     errors,
     contentHash: expected,
   }
+}
+
+function unsafeDevUnconfigured(receipt: AuthorizationReceiptV1): boolean {
+  const extensions = receipt.extensions
+  if (extensions == null || typeof extensions !== 'object') return false
+  const checks = (extensions as { checks_applied?: { unsafe_dev_unconfigured_checks?: unknown } }).checks_applied
+  return checks?.unsafe_dev_unconfigured_checks === true
 }
 
 export interface VerifyReceiptChainResult {
@@ -559,13 +648,72 @@ export interface VerifyReceiptChainResult {
 }
 
 /**
+ * Signed head of an issuer log. A verifier that holds this object can see a
+ * dropped tail. Publish it somewhere the issuer does not control.
+ */
+export interface ReceiptCheckpointV1 {
+  readonly v: 1
+  readonly kind: typeof RECEIPT_CHECKPOINT_KIND
+  readonly issuer: string
+  readonly issuerKeyId: string
+  readonly sequence: number
+  readonly contentHash: string
+  readonly signedAt: string
+  readonly signature: string
+}
+
+export type UnsignedReceiptCheckpoint = Omit<ReceiptCheckpointV1, 'signature'>
+
+export function signReceiptCheckpoint(
+  fields: UnsignedReceiptCheckpoint,
+  privateKey: KeyObject
+): ReceiptCheckpointV1 {
+  const signature = signEd25519(null, Buffer.from(canonicalReceiptJson(fields)), privateKey).toString('hex')
+  return { ...fields, signature }
+}
+
+export function verifyReceiptCheckpoint(
+  checkpoint: ReceiptCheckpointV1,
+  publicKeySpki?: string
+): { readonly valid: boolean; readonly errors: readonly string[] } {
+  const errors: string[] = []
+  if (checkpoint.v !== 1) errors.push('checkpoint.v must be 1')
+  if (checkpoint.kind !== RECEIPT_CHECKPOINT_KIND) errors.push('checkpoint.kind invalid')
+  if (typeof checkpoint.issuer !== 'string' || checkpoint.issuer.length === 0) {
+    errors.push('checkpoint.issuer invalid')
+  }
+  if (typeof checkpoint.issuerKeyId !== 'string' || checkpoint.issuerKeyId.length === 0) {
+    errors.push('checkpoint.issuerKeyId invalid')
+  }
+  if (!Number.isInteger(checkpoint.sequence) || checkpoint.sequence < 0) {
+    errors.push('checkpoint.sequence invalid')
+  }
+  if (!HEX64.test(checkpoint.contentHash)) errors.push('checkpoint.contentHash invalid')
+  if (!ISO_DATETIME.test(checkpoint.signedAt)) errors.push('checkpoint.signedAt invalid')
+  if (!HEX_SIG.test(checkpoint.signature)) errors.push('checkpoint.signature invalid')
+  if (errors.length > 0) return { valid: false, errors }
+  if (publicKeySpki == null) {
+    return { valid: false, errors: ['MISSING_PUBLIC_KEY'] }
+  }
+  const { signature, ...unsigned } = checkpoint
+  const key = createPublicKey({
+    key: Buffer.from(publicKeySpki.trim(), 'base64url'),
+    type: 'spki',
+    format: 'der',
+  })
+  const ok = verifyEd25519(null, Buffer.from(canonicalReceiptJson(unsigned)), key, Buffer.from(signature, 'hex'))
+  if (!ok) errors.push('checkpoint signature invalid')
+  return { valid: errors.length === 0, errors }
+}
+
+/**
  * Walk an ordered receipt log. Each receipt must verify on its own, carry `sequence`
  * and `prevReceiptHash`, come from the same issuer, increase `sequence` by one, and
  * name the previous receipt's `integrity.contentHash`.
  *
  * Detects omission, insertion, and reordering inside the presented segment.
- * It cannot detect a dropped tail: the verifier needs the expected head from elsewhere.
- * Signatures are checked only when `publicKeySpki` is supplied.
+ * A dropped tail is detected when `checkpoint` names a later head than the
+ * supplied suffix. Signatures are checked only when `publicKeySpki` is supplied.
  */
 export function verifyReceiptChain(
   receipts: readonly AuthorizationReceiptV1[],
@@ -573,6 +721,8 @@ export function verifyReceiptChain(
     /** Content hash the first receipt must link to. Default `null` (start of log). */
     readonly prevReceiptHash?: string | null
     readonly publicKeySpki?: string
+    /** Signed head. The last supplied receipt must be this head. */
+    readonly checkpoint?: ReceiptCheckpointV1
   }
 ): VerifyReceiptChainResult {
   const errors: string[] = []
@@ -580,15 +730,27 @@ export function verifyReceiptChain(
 
   let expectedPrev: string | null = options?.prevReceiptHash ?? null
   let expectedSequence: number | undefined
-  const issuer = receipts[0]?.issuerKeyId
+  const issuerKeyId = receipts[0]?.issuerKeyId
+  const issuer = receipts[0]?.issuer
+  const seenReceiptIds = new Set<string>()
 
   receipts.forEach((receipt, index) => {
-    const single = verifyAuthorizationReceipt(receipt)
+    const single = verifyAuthorizationReceipt(
+      receipt,
+      options?.publicKeySpki ? { publicKeySpki: options.publicKeySpki } : undefined,
+    )
     if (!single.valid) errors.push(`receipt[${index}]: ${single.errors.join('; ')}`)
-    if (options?.publicKeySpki && !verifyReceiptSignature(receipt, options.publicKeySpki)) {
-      errors.push(`receipt[${index}]: ed25519 signature invalid`)
+    if (receipt.issuerKeyId !== issuerKeyId) {
+      errors.push(`receipt[${index}]: issuerKeyId differs from chain issuer`)
     }
-    if (receipt.issuerKeyId !== issuer) errors.push(`receipt[${index}]: issuerKeyId differs from chain issuer`)
+    if (receipt.issuer !== issuer) {
+      errors.push(`receipt[${index}]: issuer differs from chain issuer`)
+    }
+    if (seenReceiptIds.has(receipt.receiptId)) {
+      errors.push(`receipt[${index}]: duplicate receiptId`)
+    } else {
+      seenReceiptIds.add(receipt.receiptId)
+    }
     if (typeof receipt.sequence !== 'number') {
       errors.push(`receipt[${index}]: sequence missing`)
     } else {
@@ -604,6 +766,24 @@ export function verifyReceiptChain(
     }
     expectedPrev = receipt.integrity.contentHash
   })
+
+  if (options?.checkpoint) {
+    const checkpoint = verifyReceiptCheckpoint(options.checkpoint, options.publicKeySpki)
+    for (const error of checkpoint.errors) errors.push(`checkpoint: ${error}`)
+    const head = receipts[receipts.length - 1]
+    if (head && options.checkpoint.sequence !== head.sequence) {
+      errors.push('checkpoint sequence is not the supplied head')
+    }
+    if (head && options.checkpoint.contentHash !== head.integrity.contentHash) {
+      errors.push('checkpoint content hash is not the supplied head')
+    }
+    if (
+      head &&
+      (options.checkpoint.issuer !== head.issuer || options.checkpoint.issuerKeyId !== head.issuerKeyId)
+    ) {
+      errors.push('checkpoint issuer does not match the supplied head')
+    }
+  }
 
   return { valid: errors.length === 0, errors }
 }

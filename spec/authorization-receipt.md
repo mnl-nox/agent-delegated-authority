@@ -154,6 +154,9 @@ A structurally valid receipt with a valid issuer signature means the issuer atte
 | `intentHash` | string | yes, when `execution` is present | Reference-profile hash of the unsigned intent presented at the execution boundary. SHA-256 over canonical JSON, 64 hex chars |
 | `executed` | boolean | no | Whether the governing runtime reported a side effect. Not an independent observation of an external system |
 | `executedAt` | ISO-8601 | no | Execution timestamp if committed |
+| `toolDefinitionHash` | string | no. Required for an authority-enforcing MCP call | The tool-definition hash the runtime presented for a call that is pin-checked ([mcp-binding.md](./mcp-binding.md)): `sha256:` followed by 64 lowercase hex chars, the same form as a grant's `tool_definition_hash`. On `ALLOW` and `REQUIRE_HUMAN` it equals the pin. On `BLOCK` it can differ from the pin. Covered by the content hash and the signature. Absent when the call is not pin-checked or no well-formed hash was presented |
+
+A verifier who also holds the tool definition recomputes `toolDefinitionHash` and, for an MCP call, checks that `intent.toolName` is `<server_id>.<tool_name>` and `execution.targetSystem` is `mcp/<server_id>/<tool_name>`. A definition that changed after the receipt was signed does not match. Like the other bindings, this records what the runtime resolved. It does not prove what the tool server ran.
 
 ### 4.7 `HumanAttestation`
 
@@ -187,13 +190,17 @@ Normative verification semantics:
 The reference profile implemented by `packages/audit-verify` is:
 
 1. Build the unsigned object without `signature` and with `integrity.contentHash` set to `""`.
-2. Canonical JSON: recursively sort object keys; UTF-8; no insignificant whitespace.
+2. Canonical JSON is RFC 8785 (JCS). Object members are written in ascending UTF-16 code-unit order directly from the sorted entries. The serializer does not rebuild a JavaScript object and then enumerate it, because integer-like keys would otherwise come out in numeric order. UTF-8. No insignificant whitespace. Finite numbers use ECMAScript Number-to-String, the same conversion as `JSON.stringify`: `500.0` is `500`, `1e-7` stays `1e-7`, and negative zero is `0`. Non-finite numbers, lone surrogates, BigInt, functions, and symbols are rejected. Undefined object members are omitted and do not enter the encoding. Dangerous keys (`__proto__`, `constructor`, `prototype`) and objects whose prototype is not `Object.prototype` or `null` are rejected. Shared vectors: `packages/audit-verify/src/canonical-json.vectors.json`. An independent check is `scripts/verify-canonical-json.py`.
 3. `contentHash = hex(SHA-256(utf8(canonicalJson)))`.
 4. Replace the placeholder with that `contentHash`.
 5. Canonicalize again, still without `signature`.
 6. `signature = hex(Ed25519.Sign(issuerPrivateKey, utf8(canonicalJson)))`.
 
 `issuerKeyId` names the public key. The reference profile does not define a hosted key directory.
+
+Receipt verbs still include `DEFER` and `SIMULATE` so already issued receipts remain verifiable. v0.1 policy evaluation does not produce those actions. See [policy-schema.md](./policy-schema.md).
+
+Compatibility: objects whose keys are not integer-index strings canonicalize to the same bytes as the previous reference profile. `examples/receipt.json` still has content hash `35a2f27d1d11b306fbbfa81d0345afe66db6c9087d760eec7f20644744f2511c`. Keys that are integer-index strings were previously emitted in numeric order (`"9"` before `"10"`). They are now lexicographic (`"10"` before `"9"`), which is what RFC 8785 requires. A receipt, tool-argument hash, or signature that covered such keys was bound to the old order and must be re-issued. The published example receipt does not use those keys.
 
 ---
 
@@ -214,11 +221,64 @@ Conforming runtimes do not perform a consequential side effect unless the govern
 
 ## 7. Verification scope
 
-A receipt is verified on its own. This draft does not define a store, an index, or a telemetry pipeline.
+A receipt is verified on its own. `valid` is true only when the issuer public key was supplied and the Ed25519 signature matched. Structure and content hash without a key are `status: integrity_only` and `valid: false` (`MISSING_PUBLIC_KEY`). This draft does not define a store, an index, or a telemetry pipeline.
 
-When an emitter sets `sequence` and `prevReceiptHash`, consecutive receipts form a hash chain: each signed body includes the prior receipt's `integrity.contentHash`. A verifier walks the ordered set: `sequence` increases by one, each `prevReceiptHash` names the previous receipt, and every receipt is from the same issuer key. That detects omission, insertion, and reordering inside the set. It does not detect a dropped tail. The verifier needs the expected latest receipt from somewhere the emitter does not control. Reference: `verifyReceiptChain` in `packages/audit-verify`.
+Receipt v1 and the receipt checkpoint stay outside the signed-object 0.2 envelope of [signed-objects.md](./signed-objects.md). This is a deliberate v0.1 compatibility constraint: the published proofs in `examples/proof/` were signed over the canonical unsigned body, and this profile does not move those bytes. Their signature is Ed25519 over that body, not `ADAP/0.2/receipt` or `ADAP/0.2/checkpoint`. Putting receipts and checkpoints inside the 0.2 envelope is a future breaking revision. It is not this change. Published proofs MUST remain verifiable offline with the current preimage.
+
+What this profile does record, on the signed receipt, is `execution.outcome`. `unknown` is the outcome when the executor was invoked and the runtime cannot claim a completed result, and it never sets `executed: true`. `not_dispatched` is only for a halt before the executor is called. `extensions.enforcement_mode` and `extensions.credential_boundary` are also on the signed body.
+
+`extensions.checks_applied` records the production checks that were actually enforced:
+
+| Field | True when |
+| --- | --- |
+| `root_authority` | `rootAuthority` was set and the dev opt-out was not |
+| `revocation_check` | `revocationCheck` was set and the dev opt-out was not |
+| `human_approver_kind` | approver kind was required |
+| `no_self_approval` | self-approval was not explicitly allowed |
+| `approval_policy` | an `approvalPolicy` hook was set |
+| `unsafe_dev_unconfigured_checks` | the receipt was minted with `unsafeDevAllowUnconfiguredChecks: true` |
+
+A verifier that sees `unsafe_dev_unconfigured_checks: true` MUST report `status: verified_nonconforming`, `valid: false`, and `failureReason: DEV_UNCONFIGURED_CHECKS`, even when the Ed25519 signature matches. It MUST NOT report `verified`.
+
+### Checkpoint (v0.1, outside the 0.2 envelope)
+
+`signReceiptCheckpoint` signs the RFC 8785 encoding of the unsigned object. The signature field is not in the preimage.
+
+| Field | Meaning |
+| --- | --- |
+| `v` | `1` |
+| `kind` | `adap.receipt.checkpoint` |
+| `issuer` | Receipt issuer id |
+| `issuerKeyId` | Fingerprint of the issuer key |
+| `sequence` | Sequence of the head receipt |
+| `contentHash` | `integrity.contentHash` of that receipt |
+| `signedAt` | ISO-8601 UTC time |
+| `signature` | Ed25519 over the canonical unsigned object, hex |
+
+`verifyReceiptCheckpoint` without the issuer public key returns `valid: false` and `MISSING_PUBLIC_KEY`. A later revision may wrap this object in `ADAP/0.2/checkpoint`. That wrap would change the preimage and would invalidate checkpoints already published. It is not part of v0.1. An external transparency log profile is future work and is not specified here.
+
+When an emitter sets `sequence` and `prevReceiptHash`, consecutive receipts form a hash chain: each signed body includes the prior receipt's `integrity.contentHash`. A verifier walks the ordered set: `sequence` increases by one, each `prevReceiptHash` names the previous receipt, and every receipt is from the same issuer key. That detects omission, insertion, and reordering inside the set. A dropped tail is detected when the verifier also holds a signed checkpoint (`kind: adap.receipt.checkpoint`) of the latest receipt: `sequence`, `contentHash`, issuer, and issuer key. `verifyReceiptChain(..., { checkpoint })` rejects a chain whose last receipt is not that head. The checkpoint is useful only when a copy is published somewhere the issuer does not control. Reference: `verifyReceiptChain` and `signReceiptCheckpoint` in `packages/audit-verify`.
 
 Standalone receipts without those fields remain conforming. They do not, by themselves, prove that none were omitted.
+
+### 7.1 What the chain proves
+
+`verifyReceiptChain` proves integrity of the **supplied** ordered segment only when each receipt's Ed25519 signature is checked with the issuer public key. Without that key the chain is not valid. It does not prove:
+
+- that the issuer never produced a conflicting fork (the issuer key can sign a new consistent chain)
+- that a dropped tail was never issued, unless a signed checkpoint of the latest head is supplied
+- cumulative spend (that check is `cumulative_max_amount` on the authority path, not a receipt-chain property)
+
+When a downstream write outcome is unknown after an authorized attempt, the reference path keeps the nonce consumed and relies on reconcile/idempotency at the resource. The receipt records the runtime's reported execution binding; it is not an independent observation of the external system.
+
+### 7.2 Emitter safety
+
+A conforming emitter:
+
+- Requires a real signature or signer. Known demo placeholders MUST NOT verify as valid evidence.
+- Redacts `argsRedacted` deny-by-default (allowlist or explicit unredacted opt-in).
+- Uses collision-resistant `receiptId` values.
+- Serializes chain appends when claiming `sequence` / `prevReceiptHash` (see `AuthorizationReceiptLog` in `adap-receipt`).
 
 ---
 
@@ -228,10 +288,10 @@ A conforming emitter:
 
 1. Uses this schema with `kind: adap.receipt` and `v: 1`
 2. Binds the intent, the policy pin and `ruleId`, the decision, and human approval when a person was required
-3. Signs under a stated profile. The reference profile is §5
+3. Signs under a stated profile. The reference profile is §5. Demo placeholders are not conforming production signatures
 4. Does not execute a consequential tool when the governing receipt is `BLOCK` or an unresolved `REQUIRE_HUMAN` / `DEFER`
 
-A conforming verifier returns `{ valid, errors[] }` without network calls. `verifyAuthorizationReceipt` checks structure and the content hash. The Ed25519 signature is checked by a verifier that holds the issuer public key (`verifyReceiptSignature`, and `verifyProtocolReceipt` on the reference path). The `adap-receipt` CLI checks the signature only when `--public-key` is set. A check without that key has not completed §5 step 3.
+A conforming verifier returns `{ valid, structureOk, contentHashOk, signatureChecked, demoSignature, errors[] }` without network calls. `verifyAuthorizationReceipt` checks structure and the content hash and rejects the known demo placeholder. The Ed25519 signature is checked when the issuer public key is supplied. The `adap-receipt` CLI checks the signature only when `--public-key` is set. A check without that key has not completed §5 step 3.
 
 ---
 

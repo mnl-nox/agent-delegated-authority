@@ -11,7 +11,9 @@ import {
   type AuthorizationReceiptV1,
 } from './authorization-receipt.js'
 
-const DUMMY_SIG = 'ab'.repeat(64)
+/** Non-demo placeholder: structure/hash checks only. Demo `ab`×64 is rejected as evidence. */
+const DUMMY_SIG = 'cd'.repeat(64)
+const DEMO_SIG = 'ab'.repeat(64)
 
 function sampleBody() {
   return {
@@ -79,8 +81,21 @@ describe('authorization receipt', () => {
     const result = verifyAuthorizationReceipt(receipt)
     expect(result.structureOk).toBe(true)
     expect(result.contentHashOk).toBe(true)
-    expect(result.valid).toBe(true)
-    expect(result.errors).toEqual([])
+    expect(result.demoSignature).toBe(false)
+    expect(result.signatureChecked).toBe(false)
+    expect(result.valid).toBe(false)
+    expect(result.status).toBe('integrity_only')
+    expect(result.failureReason).toBe('MISSING_PUBLIC_KEY')
+  })
+
+  it('rejects the known demo placeholder signature as evidence', () => {
+    const unsigned = buildUnsignedAuthorizationReceipt(sampleBody())
+    const result = verifyAuthorizationReceipt({ ...unsigned, signature: DEMO_SIG })
+    expect(result.structureOk).toBe(true)
+    expect(result.contentHashOk).toBe(true)
+    expect(result.demoSignature).toBe(true)
+    expect(result.valid).toBe(false)
+    expect(result.errors.join(' ')).toMatch(/demo placeholder/)
   })
 
   it('rejects an authority subject that disagrees with the identity chain', () => {
@@ -145,8 +160,53 @@ describe('authorization receipt', () => {
     const signature = sign(null, Buffer.from(canonicalReceiptJson(unsigned)), privateKey).toString('hex')
     const receipt: AuthorizationReceiptV1 = { ...unsigned, signature }
     const spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64url')
-    expect(verifyAuthorizationReceipt(receipt).valid).toBe(true)
+    expect(verifyAuthorizationReceipt(receipt).valid).toBe(false)
+    expect(verifyAuthorizationReceipt(receipt).status).toBe('integrity_only')
     expect(verifyReceiptSignature(receipt, spki)).toBe(true)
     expect(verifyReceiptSignature({ ...receipt, signature: DUMMY_SIG }, spki)).toBe(false)
+  })
+
+  it('accepts a well-formed execution.toolDefinitionHash and covers it with the content hash', () => {
+    const body = sampleBody()
+    const toolDefinitionHash = `sha256:${'e'.repeat(64)}`
+    const unsigned = buildUnsignedAuthorizationReceipt({
+      ...body,
+      execution: { ...body.execution, toolDefinitionHash },
+    })
+    const receipt: AuthorizationReceiptV1 = { ...unsigned, signature: DUMMY_SIG }
+    const result = verifyAuthorizationReceipt(receipt)
+    expect(result.structureOk).toBe(true)
+    expect(result.contentHashOk).toBe(true)
+    expect(unsigned.integrity.contentHash).not.toBe(contentHashOfUnsignedReceipt(body))
+
+    const swapped: AuthorizationReceiptV1 = {
+      ...receipt,
+      execution: { ...receipt.execution!, toolDefinitionHash: `sha256:${'f'.repeat(64)}` },
+    }
+    expect(verifyAuthorizationReceipt(swapped).contentHashOk).toBe(false)
+  })
+
+  it('rejects a malformed execution.toolDefinitionHash', () => {
+    const body = sampleBody()
+    for (const toolDefinitionHash of [
+      'e'.repeat(64),
+      `sha256:${'E'.repeat(64)}`,
+      `sha512:${'e'.repeat(64)}`,
+      `sha256:${'e'.repeat(63)}`,
+      '',
+      null,
+      42,
+    ]) {
+      const receipt = {
+        ...buildUnsignedAuthorizationReceipt(body),
+        execution: { ...body.execution, toolDefinitionHash },
+        signature: DUMMY_SIG,
+      }
+      const result = verifyAuthorizationReceipt(receipt)
+      expect(result.structureOk).toBe(false)
+      expect(result.errors).toContain(
+        'execution.toolDefinitionHash must be sha256: followed by 64 lowercase hex chars'
+      )
+    }
   })
 })

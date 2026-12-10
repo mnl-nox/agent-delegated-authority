@@ -1,7 +1,10 @@
 export {
   AUTHORIZATION_RECEIPT_FORMAT_VERSION,
   AUTHORIZATION_RECEIPT_KIND,
+  RECEIPT_CHECKPOINT_KIND,
   buildUnsignedAuthorizationReceipt,
+  signReceiptCheckpoint,
+  verifyReceiptCheckpoint,
   canonicalReceiptJson,
   contentHashOfUnsignedReceipt,
   normalizeAuthorizationOutcome,
@@ -24,15 +27,28 @@ export {
   type HumanAttestation,
   type HumanAttestationStatus,
   type PolicyRef,
+  type ReceiptCheckpointV1,
   type ReceiptIntegrity,
+  type UnsignedReceiptCheckpoint,
   type UnsignedAuthorizationReceipt,
+  type VerifyAuthorizationReceiptOptions,
   type VerifyAuthorizationReceiptResult,
 } from './authorization-receipt.js'
 
+export { canonicalJson, CanonicalJsonError } from './canonical-json.js'
+
 export {
+  AuthorizationReceiptLog,
+  DEMO_SIGNATURE_HEX,
   emitAuthorizationReceipt,
   emitAuthorizationReceiptFromDecision,
+  emitReceiptCheckpoint,
+  generateReceiptKeyPair,
   hashToolArgs,
+  isDemoSignatureHex,
+  signReceipt,
+  signReceiptBytes,
   type EmitAuthorizationReceiptInput,
   type DecisionLike,
+  type ReceiptSigner,
 } from './emit-authorization-receipt.js'

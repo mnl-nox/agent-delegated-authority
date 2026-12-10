@@ -1,4 +1,4 @@
-import type { KeyObject } from 'node:crypto'
+import { randomBytes, type KeyObject } from 'node:crypto'
 import {
   emitAuthorizationReceipt,
   verifyAuthorizationReceipt,
@@ -8,18 +8,37 @@ import {
 import { evaluateToolCall, type Policy, type PolicyDecision } from 'adap-policy'
 import { publicKeyFingerprint, signHex, verifyHex, sha256 } from './crypto.js'
 import { AuthorityError } from './errors.js'
+import type { DirectoryInput } from './validate.js'
 import type { NonceStore } from './nonce.js'
-import { PendingAuthorizationStore, type PendingStore } from './pending.js'
+import {
+  DEFAULT_MAX_PENDING_APPROVALS,
+  PendingAuthorizationStore,
+  type PendingStore,
+} from './pending.js'
 import {
   ImmutablePolicyResolver,
   assertPolicyContentHash,
   type PolicyResolver,
 } from './policy-resolver.js'
-import { resolveTrustedNow, type Clock } from './clock.js'
+import { MAX_ISSUED_AT_SKEW_MS, resolveTrustedNow, type Clock } from './clock.js'
 import type { Decision, HumanApproval, Identity, SignedDelegation, SignedIntent } from './protocol.js'
 import { unsignedDelegation, unsignedIntent } from './protocol.js'
 import { deepDataClone } from './snapshot.js'
-import { authorizePresented, presentAuthority, verifyHumanApproval } from './validate.js'
+import { authorityMcpCall } from './mcp-tool.js'
+import { chargeCumulativeSpend, type SpendLedger } from './spend.js'
+import {
+  assertChainProfileConsistency,
+  authorizePresented,
+  presentAuthority,
+  verifyHumanApproval,
+} from './validate.js'
+
+export class ExecutionOutcomeUnknownError extends Error {
+  constructor(message = 'downstream outcome unknown') {
+    super(message)
+    this.name = 'ExecutionOutcomeUnknownError'
+  }
+}
 
 export interface ExecutionContext {
   readonly action: string
@@ -28,6 +47,12 @@ export interface ExecutionContext {
   readonly principalId: string
   readonly parameters: Readonly<Record<string, unknown>>
   readonly intentHash: string
+  /**
+   * The runtime's tool-definition hash when one was presented, the same value the
+   * receipt binds. The executor can compare it with the live definition before
+   * dispatch and refuse one that changed after authorization.
+   */
+  readonly toolDefinitionHash?: string
 }
 
 export interface ProtocolResult {
@@ -55,7 +80,7 @@ export function authenticatedReceipt(result: ProtocolResult): AuthorizationRecei
 export interface RunAuthorityPathInput {
   readonly chain: readonly SignedDelegation[]
   readonly intent: SignedIntent
-  readonly directory: ReadonlyMap<string, string>
+  readonly directory: DirectoryInput
   /** Must be the document pinned under `policyUri` in `policyResolver`. */
   readonly policy: Policy
   readonly policyUri: string
@@ -84,10 +109,142 @@ export interface RunAuthorityPathInput {
   readonly seenApprovals?: Set<string>
   readonly receiptSequence?: number
   readonly prevReceiptHash?: string | null
+  /**
+   * Optional operator root-of-authority check. When set, a root whose issuer
+   * is not authorized fails closed (`root_not_authorized`).
+   * Self-issued roots (`issuer === subject`) are rejected unless
+   * `allowSelfIssuedRoot` is explicitly true.
+   */
+  readonly rootAuthority?: {
+    readonly mayIssueRoot: (input: {
+      readonly issuerId: string
+      readonly subjectId: string
+      readonly capabilities: readonly { readonly action: string; readonly target: string }[]
+    }) => boolean
+    /** Opt-in for issuer === subject roots. Default false (spec: reject self-issued). */
+    readonly allowSelfIssuedRoot?: boolean
+  }
+  /**
+   * Optional per-delegation revocation check. `revoked` and `unavailable` fail closed.
+   */
+  readonly revocationCheck?: (
+    delegationId: string,
+  ) => 'active' | 'revoked' | 'unavailable' | Promise<'active' | 'revoked' | 'unavailable'>
+  /**
+   * Optional human-approval identity policy. When set, self-approval and non-human
+   * approvers fail closed.
+   */
+  readonly approvalPolicy?: {
+    readonly isHuman?: (identityId: string) => boolean
+    readonly allowSelfApproval?: boolean
+  }
+  /**
+   * Max concurrent open pending approvals per (principal, agent). Default 5.
+   * Not controllable via request metadata.
+   */
+  readonly maxPendingApprovals?: number
+  /**
+   * Tolerance applied only to `issued_at` (`issued_at <= now + skew`).
+   * Default 0. Values above {@link MAX_ISSUED_AT_SKEW_MS} are rejected.
+   * `expires_at` is not extended. A non-zero value is recorded on the receipt.
+   */
+  readonly issuedAtSkewMs?: number
+  /**
+   * Verifier audience. Required unless `unsafeDevAllowUnconfiguredChecks` is set.
+   * Every delegation, intent, and approval `aud` must equal it.
+   */
+  readonly audience?: string
+  /**
+   * Dev-only escape hatch. Default false. When true, missing root authority,
+   * revocation, approver kind, and audience are not enforced. Recorded on the receipt.
+   */
+  readonly unsafeDevAllowUnconfiguredChecks?: boolean
+  readonly enforcementMode?: 'gateway' | 'in_process'
+  readonly credentialBoundary?: 'gateway_isolated' | 'caller_supplied'
+  /**
+   * Required when any delegation in the chain sets `cumulative_max_amount`.
+   * `max_amount` stays a per-intent ceiling. This ledger is the running sum.
+   */
+  readonly spendLedger?: SpendLedger
+  /**
+   * Copy tool arguments into the receipt. Default false: the emitter redacts
+   * them. Set true only when the caller has decided the arguments are not secret.
+   */
+  readonly includeArgsUnredacted?: boolean
+  readonly argsRedactedAllowlist?: readonly string[]
+  /**
+   * Runtime hash of the MCP tool definition about to be called (`sha256:` + hex).
+   * Required for an authority-enforcing MCP call (`target` under `mcp/`), and
+   * required when any delegation sets `tool_definition_hash`. A missing or
+   * different hash is `BLOCK` before policy evaluation and before dispatch.
+   * On those calls a well-formed value is bound on every receipt as
+   * `execution.toolDefinitionHash` and passed to the executor.
+   */
+  readonly mcpToolDefinitionHash?: string
 }
 
 const NONE_EXEC = 'none'
 const UNHASHABLE_EXEC = 'unhashable'
+const TOOL_DEFINITION_PIN = /^sha256:[0-9a-f]{64}$/
+
+/**
+ * The runtime tool-definition hash to bind on the receipt and hand to the executor.
+ *
+ * Bound only on a call the path pin-checks: a target under `mcp/`, or a chain that sets
+ * `tool_definition_hash`. On any other call nothing compares the value with a grant, so
+ * a receipt must not carry it as if it had been checked. A malformed value is never bound.
+ * On a pin-checked call it cannot match the pin, so the path refuses that call.
+ */
+function boundToolDefinitionHash(input: {
+  readonly mcpToolDefinitionHash?: unknown
+  readonly chain: readonly { readonly constraints?: { readonly tool_definition_hash?: unknown } }[]
+  readonly intent: { readonly target: string }
+}): string | undefined {
+  const hash = input.mcpToolDefinitionHash
+  if (typeof hash !== 'string' || !TOOL_DEFINITION_PIN.test(hash)) return undefined
+  const pinned = input.chain.some((delegation) => delegation.constraints?.tool_definition_hash != null)
+  return pinned || input.intent.target.startsWith('mcp/') ? hash : undefined
+}
+
+function assertToolDefinitionPin(
+  chain: readonly { readonly constraints: { readonly tool_definition_hash?: unknown } }[],
+  runtimeHash: string | undefined,
+  required: boolean
+): void {
+  const pins: string[] = []
+  for (const delegation of chain) {
+    const pin = delegation.constraints.tool_definition_hash
+    if (pin == null) continue
+    if (typeof pin !== 'string' || !TOOL_DEFINITION_PIN.test(pin)) {
+      throw new AuthorityError('tool_definition', 'tool definition pin is malformed', true)
+    }
+    pins.push(pin)
+  }
+  if (pins.length === 0) {
+    if (required) {
+      throw new AuthorityError('tool_definition', 'tool definition pin is required', true)
+    }
+    return
+  }
+  if (pins.some((pin) => pin !== pins[0])) {
+    throw new AuthorityError('tool_definition', 'tool definition pin mismatch', true)
+  }
+  if (runtimeHash !== pins[0]) {
+    throw new AuthorityError('tool_definition', 'tool definition pin mismatch', true)
+  }
+}
+
+function assertMcpAuthority(
+  intent: { readonly action: string; readonly target: string },
+  chain: readonly { readonly constraints: { readonly tool_definition_hash?: unknown } }[],
+  runtimeHash: string | undefined
+): void {
+  const call = authorityMcpCall(intent.action, intent.target)
+  if (call.kind === 'malformed') {
+    throw new AuthorityError('mcp_binding', call.reason, true)
+  }
+  assertToolDefinitionPin(chain, runtimeHash, call.kind === 'call')
+}
 
 function hasResolver(value: unknown): value is PolicyResolver {
   if (value == null || typeof value !== 'object') return false
@@ -123,6 +280,24 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
   let principalId: string | undefined
   let now = new Date()
   let presented: { chain: SignedDelegation[]; intent: SignedIntent } | undefined
+  /** True while verifying a human approval against an already-reserved pending nonce. */
+  let pendingApprovalContinuation = false
+
+  const issuedAtSkewMs = input.issuedAtSkewMs ?? 0
+  if (
+    typeof issuedAtSkewMs !== 'number' ||
+    !Number.isSafeInteger(issuedAtSkewMs) ||
+    issuedAtSkewMs < 0 ||
+    issuedAtSkewMs > MAX_ISSUED_AT_SKEW_MS
+  ) {
+    return unauthenticatedRejection(
+      new AuthorityError(
+        'clock',
+        `issuedAtSkewMs must be an integer from 0 to ${MAX_ISSUED_AT_SKEW_MS}`,
+        false
+      )
+    )
+  }
 
   try {
     now = resolveTrustedNow(input)
@@ -147,12 +322,86 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
       throw new AuthorityError('approval', 'approval is not bound to this intent', true)
     }
 
-    const usability = await input.ledger.assertUsable(presented.intent.nonce, intentHash)
+    assertMcpAuthority(presented.intent, presented.chain, input.mcpToolDefinitionHash)
+
+    const usability = await input.ledger.assertUsable(
+      presented.intent.actor,
+      presented.intent.nonce,
+      intentHash
+    )
     const verified = authorizePresented({
       chain: presented.chain,
       intent: presented.intent,
       now,
+      issuedAtSkewMs,
     })
+
+    const devBypass = input.unsafeDevAllowUnconfiguredChecks === true
+    if (!devBypass && !input.audience) {
+      throw new AuthorityError('audience', 'AUDIENCE_MISMATCH', true)
+    }
+    if (input.audience) {
+      const audience = input.audience
+      for (const delegation of verified.chain) {
+        if (delegation.aud !== audience) {
+          throw new AuthorityError('audience', 'AUDIENCE_MISMATCH', true)
+        }
+      }
+      if (verified.intent.aud !== audience) {
+        throw new AuthorityError('audience', 'AUDIENCE_MISMATCH', true)
+      }
+      if (input.approval && input.approval.aud !== audience) {
+        throw new AuthorityError('audience', 'AUDIENCE_MISMATCH', true)
+      }
+    }
+    if (!devBypass && !input.rootAuthority) {
+      throw new AuthorityError('root_not_authorized', 'root authority is required', true)
+    }
+    if (!devBypass && !input.revocationCheck) {
+      throw new AuthorityError('revoked', 'revocation check is required', true)
+    }
+
+    const root = verified.chain[0]
+    if (root && !root.parent_delegation_id) {
+      if (
+        root.issuer === root.subject &&
+        input.rootAuthority?.allowSelfIssuedRoot !== true
+      ) {
+        throw new AuthorityError(
+          'root_not_authorized',
+          'self-issued root not allowed',
+          true
+        )
+      }
+      if (input.rootAuthority) {
+        const allowed = input.rootAuthority.mayIssueRoot({
+          issuerId: root.issuer,
+          subjectId: root.subject,
+          capabilities: root.capabilities.map((capability) => ({
+            action: capability.action,
+            target: capability.target ?? '',
+          })),
+        })
+        if (!allowed) {
+          throw new AuthorityError(
+            'root_not_authorized',
+            'root issuer is not authorized for this grant',
+            true
+          )
+        }
+      }
+    }
+    if (input.revocationCheck) {
+      for (const delegation of verified.chain) {
+        const status = await input.revocationCheck(delegation.delegation_id)
+        if (status === 'revoked') {
+          throw new AuthorityError('revoked', `delegation ${delegation.delegation_id} is revoked`, true)
+        }
+        if (status === 'unavailable') {
+          throw new AuthorityError('revoked', 'revocation status unavailable', true)
+        }
+      }
+    }
     const pendingStore = input.pendingStore
     const seenApprovals = input.seenApprovals
     const view: RunAuthorityPathInput & { now: Date } = {
@@ -183,7 +432,7 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
       }
       if (!principalId) throw new AuthorityError('approval', 'missing principal', true)
 
-      const pending = await pendingStore.get(verified.intent.nonce)
+      const pending = await pendingStore.get(verified.intent.actor, verified.intent.nonce)
       if (!pending) {
         throw new AuthorityError('approval', 'no pending authorization for this nonce', true)
       }
@@ -227,6 +476,7 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
         toolName: verified.intent.action,
         toolArgs: deepDataClone(verified.intent.parameters) as Record<string, unknown>,
         agentRole: verified.intent.actor,
+        toolTarget: verified.intent.target,
       })
 
       if (policyDecision.action !== 'REQUIRE_HUMAN') {
@@ -240,6 +490,22 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
         throw new AuthorityError('approval', 'pinned policy rule does not match pending context', true)
       }
 
+      if (input.approvalPolicy?.isHuman && !input.approvalPolicy.isHuman(input.approval.approver_id)) {
+        throw new AuthorityError('approval', 'approver is not a human identity', true)
+      }
+      if (input.approvalPolicy?.allowSelfApproval !== true) {
+        const approverId = input.approval.approver_id
+        const subjects = new Set(verified.chain.map((delegation) => delegation.subject))
+        if (subjects.has(approverId) || approverId === verified.intent.actor) {
+          throw new AuthorityError('approval', 'approver cannot approve their own agent action', true)
+        }
+      }
+
+      const humanDecision = input.approval.decision
+      const authorityProfile = assertChainProfileConsistency(verified.chain)
+      // From here through verifyHumanApproval, schema/identity/profile/signature
+      // failures must not retire the reserved pending nonce (#25).
+      pendingApprovalContinuation = true
       verifyHumanApproval({
         approval: input.approval,
         intentHash,
@@ -252,9 +518,40 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
         directory: input.directory,
         now,
         seenApprovalKeys: seenApprovals,
+        expectedDecision: humanDecision === 'DENY' ? 'DENY' : 'APPROVE',
+        authorityProfile,
+        requireApproverKind: input.unsafeDevAllowUnconfiguredChecks !== true,
       })
+      pendingApprovalContinuation = false
 
-      await pendingStore.markApproved(verified.intent.nonce, intentHash)
+      if (humanDecision === 'DENY') {
+        await pendingStore.markDeclined(verified.intent.actor, verified.intent.nonce, intentHash)
+        await input.ledger.consume(verified.intent.actor, verified.intent.nonce, intentHash)
+        return seal(
+          { ...view, policy },
+          {
+            decision: 'BLOCK',
+            ruleId: pending.matchedRuleId,
+            reason: 'human denied the authorization',
+            alertSeverity: policyDecision.alertSeverity,
+            matched: true,
+            intentHash,
+            delegationHash,
+            policyHash,
+            executed: false,
+            failureMode: 'RULE_VIOLATION',
+            principalId,
+            human: {
+              required: true,
+              status: 'declined',
+              approverId: input.approval.approver_id,
+              decidedAt: input.approval.approved_at,
+            },
+          }
+        )
+      }
+
+      await pendingStore.markApproved(verified.intent.actor, verified.intent.nonce, intentHash)
 
       return await executeBound(
         { ...view, policy },
@@ -284,13 +581,16 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
       toolName: verified.intent.action,
       toolArgs: deepDataClone(verified.intent.parameters) as Record<string, unknown>,
       agentRole: verified.intent.actor,
+      toolTarget: verified.intent.target,
     })
 
+    // Only ALLOW reaches executeBound. REQUIRE_HUMAN pauses. Every other
+    // action, including one the v0.1 schema cannot produce, is BLOCK.
     if (
       policyDecision.action === 'BLOCK' ||
       (policyDecision.action !== 'ALLOW' && policyDecision.action !== 'REQUIRE_HUMAN')
     ) {
-      await input.ledger.consume(verified.intent.nonce, intentHash)
+      await input.ledger.consume(verified.intent.actor, verified.intent.nonce, intentHash)
       return seal(
         { ...view, policy },
         {
@@ -318,23 +618,51 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
           true
         )
       }
-      await pendingStore.put({
-        intentHash,
-        principalId,
-        agentId: verified.intent.actor,
-        delegationChainHash: delegationHash,
-        policyUri: input.policyUri,
-        policyContentHash: policyHash,
-        policyVersion: policy.version,
-        policyName: policy.policyName,
-        matchedRuleId: policyDecision.ruleId,
-        originalDecision: 'REQUIRE_HUMAN',
-        approvalState: 'pending',
-        expiry: verified.intent.expires_at,
-        nonce: verified.intent.nonce,
-        approverId: principalId,
-      })
-      await input.ledger.reserve(verified.intent.nonce, intentHash)
+      try {
+        await pendingStore.put(
+          {
+            intentHash,
+            principalId,
+            agentId: verified.intent.actor,
+            delegationChainHash: delegationHash,
+            policyUri: input.policyUri,
+            policyContentHash: policyHash,
+            policyVersion: policy.version,
+            policyName: policy.policyName,
+            matchedRuleId: policyDecision.ruleId,
+            originalDecision: 'REQUIRE_HUMAN',
+            approvalState: 'pending',
+            expiry: verified.intent.expires_at,
+            nonce: verified.intent.nonce,
+            approverId: principalId,
+          },
+          {
+            maxPendingApprovals: input.maxPendingApprovals ?? DEFAULT_MAX_PENDING_APPROVALS,
+            now,
+          }
+        )
+      } catch (error) {
+        if (error instanceof AuthorityError && error.code === 'approval_queue_full') {
+          return seal(
+            { ...view, policy },
+            {
+              decision: 'BLOCK',
+              ruleId: 'approval_queue_full',
+              reason: 'pending approval queue is full',
+              alertSeverity: 'CRITICAL',
+              matched: true,
+              intentHash,
+              delegationHash,
+              policyHash,
+              executed: false,
+              failureMode: 'RULE_VIOLATION',
+              principalId,
+            }
+          )
+        }
+        throw error
+      }
+      await input.ledger.reserve(verified.intent.actor, verified.intent.nonce, intentHash)
       return seal(
         { ...view, policy },
         {
@@ -390,8 +718,24 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
       now,
     }
     if (error instanceof AuthorityError) {
-      if (error.authenticated && error.code !== 'replay' && error.code !== 'approval') {
-        await retireNonce(input.ledger, presented.intent.nonce, intentHash)
+      // Do not burn a reserved pending nonce for unauthenticated / pre-crypto
+      // approval failures (schema, identity, profile, signature). Those codes
+      // are otherwise authenticated=true so a malformed approval could DoS the
+      // pending queue (#25). Binding failures use code `approval` and are also
+      // preserved; replay is preserved so the real consumer stays recorded.
+      const preservePendingNonce =
+        pendingApprovalContinuation &&
+        (error.code === 'schema' ||
+          error.code === 'identity' ||
+          error.code === 'profile' ||
+          error.code === 'signature')
+      if (
+        error.authenticated &&
+        error.code !== 'replay' &&
+        error.code !== 'approval' &&
+        !preservePendingNonce
+      ) {
+        await retireNonce(input.ledger, presented.intent.actor, presented.intent.nonce, intentHash)
       }
       return sealOrClosed(view, {
         decision: 'BLOCK',
@@ -407,7 +751,7 @@ export async function runAuthorityPath(input: RunAuthorityPathInput): Promise<Pr
         principalId,
       })
     }
-    await retireNonce(input.ledger, presented.intent.nonce, intentHash)
+    await retireNonce(input.ledger, presented.intent.actor, presented.intent.nonce, intentHash)
     return sealOrClosed(view, {
       decision: 'BLOCK',
       ruleId: 'system',
@@ -445,9 +789,14 @@ function sealOrClosed(
   }
 }
 
-async function retireNonce(ledger: NonceStore, nonce: string, intentHash: string): Promise<void> {
+async function retireNonce(
+  ledger: NonceStore,
+  actorId: string,
+  nonce: string,
+  intentHash: string
+): Promise<void> {
   try {
-    await ledger.consume(nonce, intentHash)
+    await ledger.consume(actorId, nonce, intentHash)
   } catch {
     // A store rejection must not escape the authority boundary.
   }
@@ -465,7 +814,7 @@ async function executeBound(
   }
 ): Promise<ProtocolResult> {
   if (!input.execute) {
-    await input.ledger.consume(input.intent.nonce, bound.intentHash)
+    await input.ledger.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
     return seal(input, {
       ...bound,
       decision: 'BLOCK',
@@ -480,7 +829,7 @@ async function executeBound(
 
   // Only ALLOW reaches the executor. Approved REQUIRE_HUMAN is represented as ALLOW.
   if (bound.decision.action !== 'ALLOW' && !bound.approved) {
-    await input.ledger.consume(input.intent.nonce, bound.intentHash)
+    await input.ledger.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
     return seal(input, {
       ...bound,
       decision: 'BLOCK',
@@ -493,12 +842,19 @@ async function executeBound(
     })
   }
 
+  await chargeCumulativeSpend({
+    chain: input.chain,
+    parameters: input.intent.parameters,
+    intentHash: bound.intentHash,
+    ledger: input.spendLedger,
+  })
+
   const presentedHash = sha256(unsignedIntent(input.intent))
   if (
     presentedHash !== bound.intentHash ||
     (input.approval != null && input.approval.intent_hash !== bound.intentHash)
   ) {
-    await input.ledger.consume(input.intent.nonce, bound.intentHash)
+    await input.ledger.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
     return seal(input, {
       ...bound,
       decision: 'BLOCK',
@@ -512,7 +868,7 @@ async function executeBound(
   }
 
   try {
-    await input.ledger.claimForExecution(input.intent.nonce, bound.intentHash)
+    await input.ledger.claimForExecution(input.intent.actor, input.intent.nonce, bound.intentHash)
   } catch (error) {
     if (error instanceof AuthorityError && error.code === 'replay') {
       return seal(input, {
@@ -529,7 +885,9 @@ async function executeBound(
     throw error
   }
 
+  const toolDefinitionHash = boundToolDefinitionHash(input)
   const ctx: ExecutionContext = {
+    ...(toolDefinitionHash !== undefined ? { toolDefinitionHash } : {}),
     action: input.intent.action,
     target: input.intent.target,
     actor: input.intent.actor,
@@ -541,32 +899,40 @@ async function executeBound(
   let result: unknown
   try {
     result = await input.execute(ctx)
-  } catch {
-    await input.ledger.fail(input.intent.nonce, bound.intentHash)
+  } catch (error) {
+    // The executor was invoked. Authority already allowed dispatch, and a
+    // downstream side effect cannot be ruled out. This matches
+    // ExecutionOutcomeUnknownError: ALLOW, outcome unknown, executed false,
+    // SYSTEM_ERROR. `not_dispatched` is only for a halt before `execute`.
+    await input.ledger.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
     return seal(input, {
-      decision: 'BLOCK',
-      ruleId: 'execution',
-      reason: 'executor failed; nothing is recorded as executed',
+      decision: 'ALLOW',
+      ruleId: bound.decision.ruleId,
+      reason:
+        error instanceof ExecutionOutcomeUnknownError
+          ? 'downstream outcome unknown'
+          : 'executor failed after dispatch; downstream outcome is unknown',
       alertSeverity: 'CRITICAL',
-      matched: false,
+      matched: bound.decision.matched,
       intentHash: bound.intentHash,
       delegationHash: bound.delegationHash,
       policyHash: bound.policyHash,
       executed: false,
       failureMode: 'SYSTEM_ERROR',
       principalId: bound.principalId,
+      executionOutcome: 'unknown',
     })
   }
 
   // The callback returned. A later store or seal failure does not rewrite that as
   // "nothing executed". The nonce is still spent so the same intent cannot retry.
   try {
-    await input.ledger.consume(input.intent.nonce, bound.intentHash)
+    await input.ledger.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
   } catch {
     // The claim already spent exclusivity. A consume race must not escape.
   }
   try {
-    await input.pendingStore?.consume(input.intent.nonce, bound.intentHash)
+    await input.pendingStore?.consume(input.intent.actor, input.intent.nonce, bound.intentHash)
   } catch {
     // Pending consume is bookkeeping after the side-effect boundary.
   }
@@ -630,15 +996,18 @@ function seal(
     readonly failureMode: 'NONE' | 'RULE_VIOLATION' | 'SYSTEM_ERROR'
     readonly principalId?: string
     readonly human?: HumanAttestation
+    readonly executionOutcome?: 'not_dispatched' | 'returned' | 'unknown' | 'failed_after_dispatch'
   }
 ): ProtocolResult {
   const decidedAt = (input.now ?? resolveTrustedNow(input)).toISOString()
+  const toolDefinitionHash = boundToolDefinitionHash(input)
   const policy = input.policy
   const executionHash = fields.executed ? sha256(fields.result ?? null) : NONE_EXEC
-  const drafted = emitAuthorizationReceipt({
+  const toolArgs = deepDataClone(input.intent.parameters) as Record<string, unknown>
+  const receipt = emitAuthorizationReceipt({
     agentId: input.intent.actor,
     toolName: input.intent.action,
-    toolArgs: deepDataClone(input.intent.parameters) as Record<string, unknown>,
+    toolArgs,
     action: fields.decision,
     ruleId: fields.ruleId,
     reason: fields.reason,
@@ -665,20 +1034,42 @@ function seal(
     issuer: input.signer.id,
     issuerKeyId: publicKeyFingerprint(input.signer.publicKey),
     decidedAt,
-    receiptId: `rcpt_${fields.intentHash.slice(0, 20)}_${fields.executed ? 'exec' : fields.decision.toLowerCase()}`,
+    // A unique per-emission suffix. The same intent can produce more than one receipt
+    // (for example two refusals), and those receipts must not share a receiptId, or a
+    // receipt log fails verifyReceiptChain's duplicate-receiptId check (#62). The readable
+    // intent/decision prefix is kept; the random tail matches emitAuthorizationReceipt.
+    receiptId: `rcpt_${fields.intentHash.slice(0, 20)}_${fields.executed ? 'exec' : fields.decision.toLowerCase()}_${randomBytes(6).toString('hex')}`,
     execution: {
       targetSystem: input.intent.target,
-      executed: fields.executed,
-      executedAt: fields.executed ? decidedAt : undefined,
+      executed: fields.executionOutcome === 'unknown' ? false : fields.executed,
+      executedAt: fields.executed && fields.executionOutcome !== 'unknown' ? decidedAt : undefined,
       intentHash: fields.intentHash,
+      outcome: fields.executionOutcome ?? (fields.executed ? 'returned' : 'not_dispatched'),
+      ...(toolDefinitionHash !== undefined ? { toolDefinitionHash } : {}),
     },
     human: fields.human,
     failureMode: fields.failureMode,
     sequence: input.receiptSequence,
     prevReceiptHash: input.prevReceiptHash,
-    signatureHex: 'ab'.repeat(64),
+    extensions: {
+      checks_applied: {
+        root_authority: Boolean(input.rootAuthority) && input.unsafeDevAllowUnconfiguredChecks !== true,
+        revocation_check: Boolean(input.revocationCheck) && input.unsafeDevAllowUnconfiguredChecks !== true,
+        human_approver_kind: input.unsafeDevAllowUnconfiguredChecks !== true,
+        no_self_approval: input.approvalPolicy?.allowSelfApproval !== true,
+        approval_policy: Boolean(input.approvalPolicy),
+        unsafe_dev_unconfigured_checks: input.unsafeDevAllowUnconfiguredChecks === true,
+      },
+      enforcement_mode: input.enforcementMode ?? 'in_process',
+      credential_boundary: input.credentialBoundary ?? 'caller_supplied',
+      ...(input.issuedAtSkewMs != null && input.issuedAtSkewMs > 0
+        ? { issuedAtSkewMs: input.issuedAtSkewMs }
+        : {}),
+    },
+    signer: input.signer.privateKey,
+    includeArgsUnredacted: input.includeArgsUnredacted === true,
+    argsRedactedAllowlist: input.argsRedactedAllowlist,
   })
-  const receipt = signReceipt(drafted, input.signer.privateKey)
   return {
     decision: fields.decision,
     ruleId: fields.ruleId,
@@ -709,9 +1100,12 @@ export function verifyProtocolReceipt(
   const structure = verifyAuthorizationReceipt(receipt)
   const { signature, ...unsigned } = receipt
   const signatureOk = verifyHex(unsigned, signature, publicKey)
-  const errors = [...structure.errors]
+  const errors = structure.errors.filter((item) => item !== 'MISSING_PUBLIC_KEY')
   if (!signatureOk) errors.push('ed25519 signature invalid')
-  return { valid: structure.valid && signatureOk, errors }
+  return {
+    valid: structure.structureOk && structure.contentHashOk && !structure.demoSignature && signatureOk,
+    errors,
+  }
 }
 
 export { ImmutablePolicyResolver, PendingAuthorizationStore }

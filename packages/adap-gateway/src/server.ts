@@ -4,20 +4,28 @@ import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import {
   exportPublicKey,
+  MemoryAuthorityDirectory,
+  publicKeyFingerprint,
   SharedNonceLedger,
+  type DirectoryIdentityKind,
   type Identity,
-} from 'adap'
+  type RunAuthorityPathInput,
+} from 'adap-core'
 import {
   applyMigrations,
   createPool,
+  decideReconciliation,
   PostgresAtomicNonceBackend,
   PostgresExecutionLog,
+  PostgresGrantRevocation,
   PostgresPendingStore,
   PostgresPolicyRegistry,
 } from 'adap-store-postgres'
 import { AlertingEventSink } from './alerts.js'
 import { JsonSecurityEventSink } from './events.js'
+import { createRootAuthority } from './root-authority.js'
 import { executeAuthorized } from './executor.js'
+import { createPolicySelector } from './policy-selection.js'
 import { STAGING_ALLOW_POLICY, STAGING_ALLOW_URI, STAGING_HUMAN_POLICY, STAGING_HUMAN_URI } from './staging-policies.js'
 import { VaultCredentialBroker } from './vault-broker.js'
 
@@ -43,23 +51,44 @@ function requiredEnv(name: string): string {
 function loadIssuer(pemPath: string): Identity {
   const privateKey = createPrivateKey(readFileSync(pemPath))
   const publicKey = createPublicKey(privateKey)
-  return { id: 'staging-runtime', publicKey: exportPublicKey(publicKey), privateKey }
+  const exported = exportPublicKey(publicKey)
+  return {
+    id: 'staging-runtime',
+    publicKey: exported,
+    privateKey,
+    kid: publicKeyFingerprint(exported),
+  }
 }
 
-function loadDirectory(filePath: string): Map<string, string> {
-  const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
-    entries?: Array<{ id?: string; publicKey?: string }>
-  }
-  const directory = new Map<string, string>()
-  for (const entry of parsed.entries ?? []) {
+const KINDS = new Set<DirectoryIdentityKind>(['human', 'agent', 'service', 'workload'])
+
+export function directoryFromConfig(parsed: unknown): MemoryAuthorityDirectory {
+  const body = parsed as { entries?: Array<{ id?: string; publicKey?: string; kind?: string }> }
+  const directory = new MemoryAuthorityDirectory()
+  for (const entry of body.entries ?? []) {
     if (!entry.id || !entry.publicKey) continue
-    directory.set(entry.id, entry.publicKey)
+    const kind = entry.kind != null && KINDS.has(entry.kind as DirectoryIdentityKind)
+      ? (entry.kind as DirectoryIdentityKind)
+      : undefined
+    directory.put({
+      identityId: entry.id,
+      kid: publicKeyFingerprint(entry.publicKey),
+      alg: 'Ed25519',
+      publicKey: entry.publicKey,
+      status: 'active',
+      kind,
+    })
   }
-  if (directory.size < 2) {
+  const ids = new Set((body.entries ?? []).filter((entry) => entry.id && entry.publicKey).map((entry) => entry.id))
+  if (ids.size < 2) {
     console.error(JSON.stringify({ channel: 'adap.security', type: 'boot.directory_incomplete' }))
     process.exit(1)
   }
   return directory
+}
+
+function loadDirectory(filePath: string): MemoryAuthorityDirectory {
+  return directoryFromConfig(JSON.parse(readFileSync(filePath, 'utf8')))
 }
 
 function tokenMatches(presented: string, expected: string): boolean {
@@ -98,6 +127,30 @@ async function migrateAndRegister(pool: ReturnType<typeof createPool>): Promise<
   throw last
 }
 
+export interface GatewayServerConfig {
+  readonly audience: string
+  readonly directory: RunAuthorityPathInput['directory']
+  readonly rootAuthority: NonNullable<RunAuthorityPathInput['rootAuthority']>
+  readonly approvalPolicy: NonNullable<RunAuthorityPathInput['approvalPolicy']>
+  readonly revocationCheck: NonNullable<RunAuthorityPathInput['revocationCheck']>
+}
+
+/** Fail closed. A missing audience, revocation check, or approval policy does not boot. */
+export function createGatewayServer(config: GatewayServerConfig): GatewayServerConfig & {
+  readonly unsafeDevAllowUnconfiguredChecks: false
+} {
+  if (typeof config.audience !== 'string' || config.audience.length === 0) {
+    throw new Error('gateway audience is required')
+  }
+  if (typeof config.revocationCheck !== 'function') {
+    throw new Error('gateway revocationCheck is required')
+  }
+  if (typeof config.approvalPolicy?.isHuman !== 'function') {
+    throw new Error('gateway approvalPolicy is required')
+  }
+  return { ...config, unsafeDevAllowUnconfiguredChecks: false }
+}
+
 export async function startGateway(): Promise<void> {
   const replica = process.env.ADAP_REPLICA_ID ?? 'gateway'
   const pool = createPool({
@@ -106,7 +159,26 @@ export async function startGateway(): Promise<void> {
     queryTimeoutMs: 4_000,
   })
   const registry = await migrateAndRegister(pool)
+  const selectPolicy = createPolicySelector(
+    JSON.parse(readFileSync(requiredEnv('ADAP_POLICY_BINDINGS_PATH'), 'utf8')),
+    registry,
+  )
   const directory = loadDirectory(requiredEnv('ADAP_DIRECTORY_PATH'))
+  const rootAuthority = createRootAuthority(
+    JSON.parse(readFileSync(requiredEnv('ADAP_ROOT_GRANTS_PATH'), 'utf8')),
+    directory,
+  )
+  const approvalPolicy = {
+    isHuman: (identityId: string) => directory.lookup(identityId)?.kind === 'human',
+  }
+  const grantRevocation = new PostgresGrantRevocation(pool)
+  const gateway = createGatewayServer({
+    audience: requiredEnv('ADAP_AUDIENCE'),
+    directory,
+    rootAuthority,
+    approvalPolicy,
+    revocationCheck: (delegationId) => grantRevocation.check(delegationId),
+  })
   const signer = loadIssuer(requiredEnv('ADAP_ISSUER_KEY_PATH'))
   const clientToken = requiredEnv('ADAP_GATEWAY_CLIENT_TOKEN')
   const broker = new VaultCredentialBroker({
@@ -198,13 +270,18 @@ export async function startGateway(): Promise<void> {
           }
           if (current.state === 'unknown' || current.state === 'started') {
             const found = await broker.lookup(intentHash)
-            await executionLog.record({
-              intentHash,
-              nonce: current.nonce,
-              correlationId: current.correlationId,
-              state: 'reconciled',
-              detail: found.found ? 'downstream_has_one_record' : 'downstream_has_no_record',
-            })
+            const decision = decideReconciliation(current.state, found.found)
+            if (decision.action === 'annotate') {
+              await executionLog.annotate(intentHash, decision.detail)
+            } else if (decision.action === 'transition') {
+              await executionLog.record({
+                intentHash,
+                nonce: current.nonce,
+                correlationId: current.correlationId,
+                state: decision.state,
+                detail: decision.detail,
+              })
+            }
           }
           const after = await executionLog.get(intentHash)
           res.writeHead(200, { 'content-type': 'application/json' })
@@ -233,12 +310,6 @@ export async function startGateway(): Promise<void> {
         res.end(JSON.stringify({ error: { code: 'unavailable', message: 'dependencies not ready' } }))
         return
       }
-      const policyUri = req.headers['x-adap-policy-uri']
-      if (policyUri !== STAGING_ALLOW_URI && policyUri !== STAGING_HUMAN_URI) {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: { code: 'policy', message: 'policy URI is not registered' } }))
-        return
-      }
       let parsed: z.infer<typeof BodySchema>
       try {
         const raw = JSON.parse((await readBody(req)).toString('utf8')) as unknown
@@ -246,6 +317,14 @@ export async function startGateway(): Promise<void> {
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: { code: 'schema', message: 'request rejected' } }))
+        return
+      }
+      let policyUri: string
+      try {
+        policyUri = selectPolicy(parsed, req.headers['x-adap-policy-uri'])
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'policy', message: 'governing policy rejected' } }))
         return
       }
       const pin = registry.resolveByUri(policyUri)
@@ -259,7 +338,12 @@ export async function startGateway(): Promise<void> {
           chain: parsed.chain as never,
           intent: parsed.intent as never,
           approval: parsed.approval as never,
-          directory,
+          directory: gateway.directory,
+          rootAuthority: gateway.rootAuthority,
+          approvalPolicy: gateway.approvalPolicy,
+          revocationCheck: gateway.revocationCheck,
+          audience: gateway.audience,
+          unsafeDevAllowUnconfiguredChecks: gateway.unsafeDevAllowUnconfiguredChecks,
           policy: pin.policy,
           policyUri,
           ledger: new SharedNonceLedger(new PostgresAtomicNonceBackend({ pool })),
@@ -279,6 +363,7 @@ export async function startGateway(): Promise<void> {
               state,
               detail: info.detail,
             })
+            return 'confirmed' as const
           },
         })
         console.info(JSON.stringify({

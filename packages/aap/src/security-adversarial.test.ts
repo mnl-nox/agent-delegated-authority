@@ -85,6 +85,7 @@ describe('ADAP-001 human approval policy substitution', () => {
     const ledger = new NonceLedger()
     let exec = 0
     const pending = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -118,6 +119,7 @@ describe('ADAP-001 human approval policy substitution', () => {
       ],
     }
     const withoutApproval = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -142,6 +144,7 @@ describe('ADAP-001 human approval policy substitution', () => {
     const ledger2 = new NonceLedger()
     const intent2 = signedApply(agent, root, 420, 'adap001-nr')
     const pending2 = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent: intent2,
       directory,
@@ -154,6 +157,7 @@ describe('ADAP-001 human approval policy substitution', () => {
       signer,
     })
     const substituted = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent: intent2,
       directory,
@@ -189,6 +193,7 @@ describe('ADAP-001 human approval policy substitution', () => {
 
     // Continuation must present the pinned document. The resolver refuses a different body.
     const approved = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -230,6 +235,7 @@ describe('ADAP-001 human approval policy substitution', () => {
     const ledger = new NonceLedger()
     const seen = new Set<string>()
     const pending = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -256,6 +262,7 @@ describe('ADAP-001 human approval policy substitution', () => {
       principal
     )
     const wrongAgent = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -279,25 +286,26 @@ describe('ADAP-001 human approval policy substitution', () => {
 describe('ADAP-002 object-valued nonce replay', () => {
   it('rejects object/array/number nonces and blocks independent JSON parse replay', () => {
     const ledger = new NonceLedger()
-    expect(() => ledger.claimForExecution({ value: 'x' } as unknown as string, 'h')).toThrow(/nonce/)
-    expect(() => ledger.claimForExecution(['x'] as unknown as string, 'h')).toThrow(/nonce/)
-    expect(() => ledger.claimForExecution(1 as unknown as string, 'h')).toThrow(/nonce/)
+    const actor = 'agt_example'
+    expect(() => ledger.claimForExecution(actor, { value: 'x' } as unknown as string, 'h')).toThrow(/nonce/)
+    expect(() => ledger.claimForExecution(actor, ['x'] as unknown as string, 'h')).toThrow(/nonce/)
+    expect(() => ledger.claimForExecution(actor, 1 as unknown as string, 'h')).toThrow(/nonce/)
     expect(() => assertValidNonce(null)).toThrow(/nonce/)
 
     const wire = JSON.stringify({ nonce: 'replay-wire-1' })
     const a = JSON.parse(wire) as { nonce: string }
     const b = JSON.parse(wire) as { nonce: string }
-    ledger.claimForExecution(a.nonce, 'hash-1')
-    ledger.consume(a.nonce, 'hash-1')
-    expect(() => ledger.claimForExecution(b.nonce, 'hash-1')).toThrow(/nonce/)
+    ledger.claimForExecution(actor, a.nonce, 'hash-1')
+    ledger.consume(actor, a.nonce, 'hash-1')
+    expect(() => ledger.claimForExecution(actor, b.nonce, 'hash-1')).toThrow(/nonce/)
 
     const objectWire = JSON.stringify({ nonce: { value: 'same-nonce' } })
     const left = JSON.parse(objectWire) as { nonce: { value: string } }
     const right = JSON.parse(objectWire) as { nonce: { value: string } }
     expect(left).not.toBe(right)
     expect(left.nonce).not.toBe(right.nonce)
-    expect(() => ledger.claimForExecution(left.nonce as unknown as string, 'hash-obj')).toThrow(/nonce/)
-    expect(() => ledger.claimForExecution(right.nonce as unknown as string, 'hash-obj')).toThrow(/nonce/)
+    expect(() => ledger.claimForExecution(actor, left.nonce as unknown as string, 'hash-obj')).toThrow(/nonce/)
+    expect(() => ledger.claimForExecution(actor, right.nonce as unknown as string, 'hash-obj')).toThrow(/nonce/)
   })
 
   it('blocks a second authority request after an independent JSON parse of the same nonce', async () => {
@@ -340,8 +348,10 @@ describe('ADAP-002 object-valued nonce replay', () => {
         return { ok: true }
       },
     }
-    const allowed = await runAuthorityPath({ ...shared, intent: first })
-    const replay = await runAuthorityPath({ ...shared, intent: second })
+    const allowed = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true, ...shared, intent: first })
+    const replay = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true, ...shared, intent: second })
     expect(allowed.decision).toBe('ALLOW')
     expect(allowed.executed).toBe(true)
     expect(replay.decision).toBe('BLOCK')
@@ -473,6 +483,7 @@ describe('ADAP-007 missing required intent fields', () => {
     ]
     for (const intent of malformed) {
       const result = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
         chain: [root],
         intent: intent as unknown as SignedIntent,
         directory,
@@ -501,6 +512,7 @@ describe('ADAP-008 trusted clock', () => {
     const { agent, signer, directory, root, pendingStore, policyResolver } = fixture()
     const intent = signedApply(agent, root, 420, 'adap008')
     const expired = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -523,6 +535,7 @@ describe('ADAP-008 trusted clock', () => {
     const intent = signedApply(agent, root, 10, 'adap008-caller-now')
     let exec = 0
     const result = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent,
       directory,
@@ -610,6 +623,7 @@ describe('execution gate', () => {
     const { agent, signer, directory, root, pendingStore, policyResolver } = fixture()
     let exec = 0
     const pending = await runAuthorityPath({
+      unsafeDevAllowUnconfiguredChecks: true,
       chain: [root],
       intent: signedApply(agent, root, 420, 'exec-gate'),
       directory,

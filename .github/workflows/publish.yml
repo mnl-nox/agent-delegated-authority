@@ -1,0 +1,52 @@
+name: Publish packages
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Provenance needs the workflow's OIDC token. The job does not write to the repository.
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Publish in dependency order
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          publish_if_missing() {
+            name="$1"
+            version="$(node -p "require('./packages/$2/package.json').version")"
+            if npm view "${name}@${version}" version >/dev/null 2>&1; then
+              echo "skip ${name}@${version}"
+            else
+              pnpm --filter "$name" publish --access public --provenance --no-git-checks
+            fi
+          }
+          publish_if_missing adap-receipt audit-verify
+          publish_if_missing adap-policy policy-engine
+          publish_if_missing adap-core aap
+          publish_if_missing adap-store-postgres adap-store-postgres
+          publish_if_missing adap-gateway adap-gateway
