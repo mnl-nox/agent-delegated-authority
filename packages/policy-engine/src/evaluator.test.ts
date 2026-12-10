@@ -3,6 +3,7 @@ import { evaluateToolCall, parsePolicyDocument } from './engine.js'
 import {
   NumericComparisonError,
   evaluateCondition,
+  omitFreeformArgs,
 } from './evaluator.js'
 
 const ROLE = 'agt_test'
@@ -263,6 +264,14 @@ rules:
   })
 })
 
+
+describe('legacy freeform argument helper compatibility', () => {
+  it('is a deprecated no-op and does not strip authorized parameters', () => {
+    const args = { system: 'prod', prompt: 'deploy', messages: ['request'] }
+    expect(omitFreeformArgs(args)).toBe(args)
+    expect(omitFreeformArgs(undefined)).toBeUndefined()
+  })
+})
 
 describe('policy evaluation uses the complete argument snapshot (#82)', () => {
   const formerlyFilteredKeys = [
