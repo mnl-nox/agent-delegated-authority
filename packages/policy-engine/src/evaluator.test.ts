@@ -323,6 +323,33 @@ rules:
     },
   )
 
+  it('allows REQUIRE_HUMAN rules to inspect freeform arguments', () => {
+    const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: human-review-freeform
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: review_untrusted_prompt
+    action: REQUIRE_HUMAN
+    condition: "tool.name == 'ops.deploy' && args.prompt == 'review'"
+    alertSeverity: MEDIUM
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+    const decision = evaluateToolCall({
+      policy,
+      toolName: 'ops.deploy',
+      toolArgs: { prompt: 'review', service: 'billing' },
+      agentRole: ROLE,
+    })
+
+    expect(decision.action).toBe('REQUIRE_HUMAN')
+    expect(decision.ruleId).toBe('review_untrusted_prompt')
+  })
+
   it('exposes the same complete fields through args and tool.args', () => {
     const policy = parsePolicyDocument(`version: "1.0.0"
 policyName: complete-tool-args
