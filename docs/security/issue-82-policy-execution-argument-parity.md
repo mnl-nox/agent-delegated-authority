@@ -3,7 +3,7 @@
 **Tracking issue:** [#82](https://github.com/Hardalion/agent-delegated-authority/issues/82)  
 **Affected component:** `packages/policy-engine/src/evaluator.ts`, consumed by `packages/aap/src/path.ts`  
 **Assessment:** High severity authorization-integrity defect  
-**Status:** Remediation implemented in this branch; automated CI validation pending.
+**Status:** Remediation implemented. Automated CI passed on implementation commit `dc2cc3563ee4692f4001979451cdc329d506acf5` (ADAP CI run #12); the report-only follow-up records that result.
 
 ## Executive finding
 
@@ -88,7 +88,7 @@ The new tests are designed to prove:
 - The production deployment case never invokes the executor.
 - A permitted staging deployment still invokes the executor once with the exact parameters.
 
-**Validation integrity:** the GitHub repository-editing interface used to prepare this branch does not execute the repository's Node test suite locally. Do not treat test source addition as a passing test result. The PR must be checked against its GitHub Actions runs before merge.
+**Validation integrity:** the GitHub repository-editing interface used to prepare this branch does not execute the repository's Node test suite locally. Do not treat test source addition as a passing test result. The implementation commit passed the PR's GitHub Actions validation (typecheck, unit/integration, security adversarial, build, smoke, authority demo, published proof, attack suite, canonical JSON, dependency audit, PostgreSQL integration, and secret scan).
 
 ## Residual risks and boundaries
 
