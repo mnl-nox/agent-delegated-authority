@@ -498,6 +498,19 @@ export function inferToolFromPayload(payload: string): string | undefined {
  * data, never instructions to this process.
  */
 
+/**
+ * Compatibility shim retained for callers of the pre-0.2 evaluator API.
+ *
+ * @deprecated Policy evaluation must never filter authorized parameters.
+ * This function now returns its input unchanged; use the complete argument
+ * snapshot when building any policy context.
+ */
+export function omitFreeformArgs(
+  args?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return args
+}
+
 export function buildEvaluationContext(input: {
   toolName?: string
   toolArgs?: Record<string, unknown>
