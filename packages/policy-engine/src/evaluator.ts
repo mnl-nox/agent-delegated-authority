@@ -490,25 +490,34 @@ export function inferToolFromPayload(payload: string): string | undefined {
 }
 
 /**
- * Preserve the complete signed argument snapshot for policy evaluation.
+ * Remove freeform fields from an ALLOW rule's evaluation context.
  *
- * Filtering fields here creates an authorization/execution split: the executor
- * receives the original intent parameters while rules see a reduced object.
- * Conditions are parsed by this deterministic evaluator; argument strings are
- * data, never instructions to this process.
+ * BLOCK and REQUIRE_HUMAN rules must evaluate the complete verified argument
+ * snapshot. Freeform values must not independently satisfy an ALLOW condition.
  */
+const FREEFORM_ARG_KEYS = new Set([
+  'prompt',
+  'sourceText',
+  'jailbreak',
+  'instruction',
+  'system',
+  'systemPrompt',
+  'messages',
+  'chat',
+  'userMessage',
+  'inputText',
+])
 
-/**
- * Compatibility shim retained for callers of the pre-0.2 evaluator API.
- *
- * @deprecated Policy evaluation must never filter authorized parameters.
- * This function now returns its input unchanged; use the complete argument
- * snapshot when building any policy context.
- */
 export function omitFreeformArgs(
   args?: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-  return args
+  if (!args) return args
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    if (FREEFORM_ARG_KEYS.has(key)) continue
+    out[key] = value
+  }
+  return out
 }
 
 export function buildEvaluationContext(input: {
