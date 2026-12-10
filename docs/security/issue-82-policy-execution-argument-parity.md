@@ -7,7 +7,7 @@
 
 ## Executive finding
 
-The policy evaluator previously removed a fixed set of argument names before evaluating policy conditions:
+The policy evaluator previously removed a fixed set of argument names before evaluating every policy condition:
 
 `prompt`, `sourceText`, `jailbreak`, `instruction`, `system`, `systemPrompt`, `messages`, `chat`, `userMessage`, and `inputText`.
 
@@ -57,8 +57,9 @@ The evaluator is a deterministic expression parser; it does not execute argument
 1. Removed the freeform-argument denylist from the evaluation-context construction.
 2. Passed the complete verified argument snapshot to both `args.*` and `tool.args.*`.
 3. Preserved existing path-resolution safeguards: own-property traversal and rejection of dangerous property names remain in place.
-4. Retained the exported `omitFreeformArgs` symbol as a deprecated no-op compatibility shim; it no longer filters any parameter.
-5. Added policy-engine regression coverage for all ten formerly filtered keys and the `tool.args.system` alias.
+
+4. Kept `omitFreeformArgs` for compatibility, but moved its use to `ALLOW` rule evaluation only. `BLOCK` and `REQUIRE_HUMAN` rules receive the full verified parameters.
+5. Added policy-engine regression coverage for all ten formerly filtered keys and the `tool.args.system` alias; existing tests continue to prove that freeform text cannot independently satisfy an `ALLOW` condition.
 6. Added an authority-path integration regression: `system: prod` must be blocked before executor invocation; `system: staging` remains allowed by the explicit tool rule.
 7. Updated the threat model and removed the now-resolved issue from the residual-risk inventory.
 
@@ -81,8 +82,9 @@ pnpm smoke
 
 The new tests are designed to prove:
 
-- Each formerly filtered argument can trigger an explicit `BLOCK`.
-- The same fields are visible through `args.*` and `tool.args.*`.
+- Each formerly filtered argument can trigger an explicit `BLOCK` or `REQUIRE_HUMAN`.
+- The same fields are visible through `args.*` and `tool.args.*` to restrictive rules.
+- Freeform arguments cannot independently satisfy an `ALLOW` rule.
 - The production deployment case never invokes the executor.
 - A permitted staging deployment still invokes the executor once with the exact parameters.
 
@@ -99,7 +101,7 @@ The new tests are designed to prove:
 ## Review checklist
 
 - [ ] CI passes on the PR head: build, typecheck, complete test suite, security tests, smoke test.
-- [ ] Review confirms downstream callers do not rely on the deprecated `omitFreeformArgs` shim to remove data; it now returns the original argument object.
+- [ ] Review confirms the freeform denylist is applied only to `ALLOW` rules, never to `BLOCK` or `REQUIRE_HUMAN` rules.
 - [ ] Review confirms policy authors understand that freeform values are now addressable by exact field path.
 - [ ] Confirm the deployment uses `defaultAction: BLOCK` for consequential policies.
 - [ ] Merge only after the PR is mergeable and required checks are green.
