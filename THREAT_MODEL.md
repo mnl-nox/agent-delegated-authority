@@ -26,6 +26,7 @@ A correct decision means the presented delegation, intent, and policy authorized
 - Non-finite / unsafe amounts. `NaN`, ±Infinity, and non-safe-integer amounts are rejected. A policy comparison that sees a non-finite number returns `BLOCK` (`amount_not_finite`) and does not fall through to `defaultAction: ALLOW`.
 - Prototype-key influence. Dangerous keys and non-plain prototypes are rejected at canonicalization and constraint normalization.
 - Nested parameter mutation after authorization. Execution and the receipt use deep copies of the verified snapshot.
+- Policy/execution argument parity. The evaluator receives the complete verified intent parameter snapshot; the executor receives that same snapshot. A policy cannot silently lose a field that remains executable.
 - Unauthenticated nonce griefing. Signature verification happens before any nonce reserve/claim/consume.
 - Canonicalization exceptions escaping the public API. Malformed input returns a structured `BLOCK` without a throw.
 - Caller-controlled time. A `now` field on the authority-path input is rejected. Expiry uses a trusted `Clock`.
@@ -49,6 +50,7 @@ In the reference path:
 | Policy substitution | Operator-owned resolver is required. Unknown URIs are not registered from the caller. Caller policy must hash to the pin. |
 | Signature / policy mismatch | Canonical JSON rejects `__proto__` / `constructor` / `prototype` keys and non-plain prototypes so signed bytes match evaluated data. |
 | Unauthorized execution | `BLOCK` and unresolved `REQUIRE_HUMAN` return before the executor. |
+| Evaluated vs executed parameters | Every intent parameter is visible to `args.*` and `tool.args.*` policy paths before dispatch; the executor receives the same verified parameter snapshot. |
 | Receipt forgery under a known issuer key | Signature + content hash cover the body. Semantic invariants reject contradictory action/outcome/execution. |
 | Receipt overclaim | A valid structure does not prove downstream side effects unless `execution.executed` is true and consistent with `ALLOW`. The callback's return is what the path reports. |
 
