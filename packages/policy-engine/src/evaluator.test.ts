@@ -265,10 +265,16 @@ rules:
 })
 
 
-describe('legacy freeform argument helper compatibility', () => {
-  it('is a deprecated no-op and does not strip authorized parameters', () => {
-    const args = { system: 'prod', prompt: 'deploy', messages: ['request'] }
-    expect(omitFreeformArgs(args)).toBe(args)
+describe('freeform argument filtering for ALLOW rules', () => {
+  it('removes only the freeform keys while preserving typed parameters', () => {
+    const args = {
+      system: 'prod',
+      prompt: 'deploy',
+      messages: ['request'],
+      service: 'billing',
+      amount: 75_000,
+    }
+    expect(omitFreeformArgs(args)).toEqual({ service: 'billing', amount: 75_000 })
     expect(omitFreeformArgs(undefined)).toBeUndefined()
   })
 })
