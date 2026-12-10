@@ -262,3 +262,76 @@ rules:
     expect(decision.ruleId).toBe('default_block')
   })
 })
+
+
+describe('policy evaluation uses the complete argument snapshot (#82)', () => {
+  const formerlyFilteredKeys = [
+    'prompt',
+    'sourceText',
+    'jailbreak',
+    'instruction',
+    'system',
+    'systemPrompt',
+    'messages',
+    'chat',
+    'userMessage',
+    'inputText',
+  ] as const
+
+  it.each(formerlyFilteredKeys)(
+    'allows a BLOCK rule to inspect the %s argument',
+    (key) => {
+      const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: complete-args
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: block_sensitive_environment
+    action: BLOCK
+    condition: "tool.name == 'ops.deploy' && args.${key} == 'prod'"
+    alertSeverity: CRITICAL
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+      const decision = evaluateToolCall({
+        policy,
+        toolName: 'ops.deploy',
+        toolArgs: { [key]: 'prod' },
+        agentRole: ROLE,
+      })
+
+      expect(decision.action).toBe('BLOCK')
+      expect(decision.ruleId).toBe('block_sensitive_environment')
+    },
+  )
+
+  it('exposes the same complete fields through args and tool.args', () => {
+    const policy = parsePolicyDocument(`version: "1.0.0"
+policyName: complete-tool-args
+targetAgents: ["*"]
+defaultAction: BLOCK
+rules:
+  - ruleId: block_production
+    action: BLOCK
+    condition: "tool.name == 'ops.deploy' && tool.args.system == 'prod'"
+    alertSeverity: CRITICAL
+  - ruleId: deploy_allow
+    action: ALLOW
+    condition: "tool.name == 'ops.deploy'"
+    alertSeverity: LOW
+`)
+
+    const decision = evaluateToolCall({
+      policy,
+      toolName: 'ops.deploy',
+      toolArgs: { system: 'prod', service: 'billing' },
+      agentRole: ROLE,
+    })
+
+    expect(decision.action).toBe('BLOCK')
+    expect(decision.ruleId).toBe('block_production')
+  })
+})
