@@ -489,31 +489,14 @@ export function inferToolFromPayload(payload: string): string | undefined {
   return undefined
 }
 
-/** Chat / jailbreak fields are not inputs to the evaluator. Typed tool args stay. */
-const FREEFORM_ARG_KEYS = new Set([
-  'prompt',
-  'sourceText',
-  'jailbreak',
-  'instruction',
-  'system',
-  'systemPrompt',
-  'messages',
-  'chat',
-  'userMessage',
-  'inputText',
-])
-
-export function omitFreeformArgs(
-  args?: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  if (!args) return args
-  const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(args)) {
-    if (FREEFORM_ARG_KEYS.has(key)) continue
-    out[key] = value
-  }
-  return out
-}
+/**
+ * Preserve the complete signed argument snapshot for policy evaluation.
+ *
+ * Filtering fields here creates an authorization/execution split: the executor
+ * receives the original intent parameters while rules see a reduced object.
+ * Conditions are parsed by this deterministic evaluator; argument strings are
+ * data, never instructions to this process.
+ */
 
 export function buildEvaluationContext(input: {
   toolName?: string
@@ -524,7 +507,7 @@ export function buildEvaluationContext(input: {
   toolTarget?: string
   context?: Record<string, unknown>
 }): EvaluationContext {
-  const mergedArgs = omitFreeformArgs(input.toolArgs ?? input.args)
+  const mergedArgs = input.toolArgs ?? input.args
   const inferred =
     input.toolName ?? (input.payload ? inferToolFromPayload(input.payload) : undefined)
   const tool =
