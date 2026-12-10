@@ -57,9 +57,10 @@ The evaluator is a deterministic expression parser; it does not execute argument
 1. Removed the freeform-argument denylist from the evaluation-context construction.
 2. Passed the complete verified argument snapshot to both `args.*` and `tool.args.*`.
 3. Preserved existing path-resolution safeguards: own-property traversal and rejection of dangerous property names remain in place.
-4. Added policy-engine regression coverage for all ten formerly filtered keys and the `tool.args.system` alias.
-5. Added an authority-path integration regression: `system: prod` must be blocked before executor invocation; `system: staging` remains allowed by the explicit tool rule.
-6. Updated the threat model and removed the now-resolved issue from the residual-risk inventory.
+4. Retained the exported `omitFreeformArgs` symbol as a deprecated no-op compatibility shim; it no longer filters any parameter.
+5. Added policy-engine regression coverage for all ten formerly filtered keys and the `tool.args.system` alias.
+6. Added an authority-path integration regression: `system: prod` must be blocked before executor invocation; `system: staging` remains allowed by the explicit tool rule.
+7. Updated the threat model and removed the now-resolved issue from the residual-risk inventory.
 
 The change does not add implicit authorization. Operators must still write explicit rules for sensitive parameters and use `defaultAction: BLOCK` for closed-world policies.
 
@@ -98,7 +99,7 @@ The new tests are designed to prove:
 ## Review checklist
 
 - [ ] CI passes on the PR head: build, typecheck, complete test suite, security tests, smoke test.
-- [ ] Review confirms no other consumer relied on `omitFreeformArgs` as a public API.
+- [ ] Review confirms downstream callers do not rely on the deprecated `omitFreeformArgs` shim to remove data; it now returns the original argument object.
 - [ ] Review confirms policy authors understand that freeform values are now addressable by exact field path.
 - [ ] Confirm the deployment uses `defaultAction: BLOCK` for consequential policies.
 - [ ] Merge only after the PR is mergeable and required checks are green.
